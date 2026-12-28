@@ -1,4 +1,4 @@
-const CACHE_NAME = 'pwa-player-v6';
+const CACHE_NAME = 'pwa-player-v7';
 
 const APP_SHELL_ASSETS = [
   './',

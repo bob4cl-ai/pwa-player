@@ -119,6 +119,8 @@ let osdTimerId = 0;
 let copyResetTimerId = 0;
 let dragDepth = 0;
 let pointerInsideControls = false;
+let lastPointerX = -1;
+let lastPointerY = -1;
 let lastDisplayedSecond = -1;
 
 // Subsystems
@@ -197,9 +199,20 @@ function clearIdleTimer() {
   }
 }
 
+function areControlsHidden() {
+  return shell.classList.contains('controls-hidden');
+}
+
 function showControls(scheduleAutoHide = true) {
+  const wasHidden = areControlsHidden();
   shell.classList.remove('controls-hidden');
   clearIdleTimer();
+
+  if (wasHidden && hasMedia) {
+    progressBarWidth = progressBar.clientWidth;
+    updateTimelineUI(video.currentTime);
+    updateBufferedUI();
+  }
 
   if (scheduleAutoHide && shouldAutoHideControls()) {
     idleTimerId = window.setTimeout(() => {
@@ -292,6 +305,7 @@ async function loadVideoFile(file) {
   currentFileName = file.name || 'Untitled video';
   currentObjectUrl = URL.createObjectURL(file);
   hasMedia = true;
+  pointerInsideControls = false;
   lastDisplayedSecond = -1;
 
   shell.classList.add('has-media');
@@ -522,7 +536,9 @@ function skipBy(deltaSeconds) {
   if (!hasMedia || !Number.isFinite(video.duration)) return;
   const target = clamp(video.currentTime + deltaSeconds, 0, video.duration);
   video.currentTime = target;
-  updateTimelineUI(target);
+  if (!areControlsHidden()) {
+    updateTimelineUI(target);
+  }
   const sign = deltaSeconds > 0 ? '+' : '';
   showOSD(`${sign}${deltaSeconds}s · ${formatTime(target)}`);
 }
@@ -711,9 +727,12 @@ function updateFullscreenUI() {
 
   // Measure progress bar width once after layout transition
   progressBarWidth = progressBar.clientWidth;
-  updateTimelineUI();
+  if (!areControlsHidden()) {
+    updateTimelineUI();
+  }
 
   if (fs && hasMedia && !video.paused) {
+    pointerInsideControls = false;
     showControls(true);
   } else {
     showControls(!video.paused);
@@ -1005,10 +1024,10 @@ video.addEventListener('loadedmetadata', () => {
 });
 
 video.addEventListener('timeupdate', () => {
-  // Skip UI writes while scrubbing or when tab is hidden to save battery
+  // Skip UI writes while scrubbing, hidden tab, or hidden controls to save battery
   if (document.visibilityState === 'hidden') return;
   subtitleManager.updateBitmapOverlay(video.currentTime);
-  if (isScrubbing) return;
+  if (isScrubbing || areControlsHidden()) return;
   updateTimelineUI();
 });
 
@@ -1017,7 +1036,7 @@ video.addEventListener('seeked', () => {
 });
 
 video.addEventListener('progress', () => {
-  if (document.visibilityState === 'hidden') return;
+  if (document.visibilityState === 'hidden' || areControlsHidden()) return;
   updateBufferedUI();
 });
 
@@ -1145,9 +1164,16 @@ videoStage.addEventListener('dblclick', (e) => {
   toggleFullscreen();
 });
 
-// Pointer activity reveals controls; hovering controls keeps them visible
-shell.addEventListener('pointermove', () => {
+// Pointer activity reveals controls; ignore synthetic 0px browser pointermove events
+shell.addEventListener('pointermove', (e) => {
   if (!hasMedia) return;
+  if (e.pointerType !== 'touch') {
+    const dx = Math.abs(e.clientX - lastPointerX);
+    const dy = Math.abs(e.clientY - lastPointerY);
+    if (lastPointerX >= 0 && dx < 4 && dy < 4) return;
+    lastPointerX = e.clientX;
+    lastPointerY = e.clientY;
+  }
   showControls(true);
 }, { passive: true });
 
