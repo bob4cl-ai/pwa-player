@@ -1,0 +1,1191 @@
+/* PWA Player — ChromeOS (Material You / Jelly) Design System
+ * Engineered for minimal GPU/CPU overhead and long battery life.
+ */
+
+:root {
+  /* ChromeOS Dark Surface Palette (Material 3 Tonal) */
+  --cros-bg: #0e1014;
+  --cros-cinema-bg: #000000;
+  --cros-surface-1: #171a21;
+  --cros-surface-2: #1f242e;
+  --cros-surface-3: #282e3b;
+  --cros-surface-glass: rgba(24, 28, 36, 0.84);
+  --cros-surface-glass-strong: rgba(24, 28, 36, 0.94);
+
+  /* ChromeOS Material Blue Dynamic Accent */
+  --cros-primary: #8ab4f8;
+  --cros-primary-hover: #aecbfa;
+  --cros-primary-container: #004a77;
+  --cros-on-primary: #062e6f;
+  --cros-on-primary-container: #c2e7ff;
+
+  /* Text & Hairlines */
+  --cros-text-primary: #e8edf5;
+  --cros-text-secondary: #a1acb9;
+  --cros-text-muted: #768293;
+  --cros-outline: rgba(227, 232, 240, 0.12);
+  --cros-outline-strong: rgba(138, 180, 248, 0.45);
+  --cros-state-hover: rgba(232, 237, 245, 0.1);
+  --cros-state-active: rgba(232, 237, 245, 0.16);
+  --cros-error: #f28b82;
+  --cros-error-bg: rgba(96, 20, 16, 0.88);
+
+  /* Shape & Motion (Material 3 Emphasized) */
+  --radius-sm: 8px;
+  --radius-md: 14px;
+  --radius-lg: 20px;
+  --radius-xl: 28px;
+  --radius-pill: 9999px;
+  --ease-standard: cubic-bezier(0.2, 0, 0, 1);
+  --ease-decel: cubic-bezier(0.05, 0.7, 0.1, 1);
+  --dur-fast: 140ms;
+  --dur-med: 220ms;
+
+  /* Typography */
+  --font-sans: "Google Sans", "Google Sans Text", "Inter", "Roboto", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "Google Sans Mono", "Roboto Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  color-scheme: dark;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background-color: var(--cros-bg);
+  color: var(--cros-text-primary);
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 1.45;
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+button,
+input {
+  font: inherit;
+  color: inherit;
+}
+
+button {
+  background: none;
+  border: none;
+  padding: 0;
+  cursor: pointer;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+button:focus-visible,
+[role="slider"]:focus-visible {
+  outline: 2px solid var(--cros-primary);
+  outline-offset: 2px;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* ==========================================================================
+   Main Player Shell
+   ========================================================================== */
+
+.player-shell {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  background-color: var(--cros-bg);
+  overflow: hidden;
+  isolation: isolate;
+}
+
+.player-shell.has-media {
+  background-color: var(--cros-cinema-bg);
+}
+
+/* Hide cursor & controls cleanly during fullscreen or idle playback */
+.player-shell.controls-hidden {
+  cursor: none;
+}
+
+.player-shell.controls-hidden .top-bar,
+.player-shell.controls-hidden .controls-container {
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+}
+
+.player-shell.controls-hidden .top-bar {
+  transform: translate3d(0, -10px, 0);
+}
+
+.player-shell.controls-hidden .controls-container {
+  transform: translate3d(0, 12px, 0);
+}
+
+/* ==========================================================================
+   Video Stage (Container Query Units for Exact Aspect Ratios)
+   ========================================================================== */
+
+.video-stage {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  container-type: size;
+  background: transparent;
+  overflow: hidden;
+  z-index: 1;
+}
+
+.video-element {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  background: transparent;
+  transition: opacity var(--dur-med) var(--ease-standard);
+}
+
+.player-shell:not(.has-media) .video-element {
+  opacity: 0;
+  pointer-events: none;
+}
+
+/* Aspect Ratio Modes (Zero-JS Resize Layout via cqw/cqh) */
+.video-element.aspect-fit {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+
+.video-element.aspect-fill {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.video-element.aspect-16-9 {
+  width: min(100cqw, calc(100cqh * 16 / 9));
+  height: min(100cqh, calc(100cqw * 9 / 16));
+  object-fit: fill;
+}
+
+.video-element.aspect-4-3 {
+  width: min(100cqw, calc(100cqh * 4 / 3));
+  height: min(100cqh, calc(100cqw * 3 / 4));
+  object-fit: fill;
+}
+
+.video-element.aspect-21-9 {
+  width: min(100cqw, calc(100cqh * 21 / 9));
+  height: min(100cqh, calc(100cqw * 9 / 21));
+  object-fit: fill;
+}
+
+.video-element.aspect-stretch {
+  width: 100%;
+  height: 100%;
+  object-fit: fill;
+}
+
+/* Native Subtitle / Closed Caption Styling */
+.video-element::cue {
+  background-color: rgba(11, 13, 17, 0.82);
+  color: #f8fafc;
+  font-family: var(--font-sans);
+  font-size: clamp(1rem, 2.4vw, 1.6rem);
+  line-height: 1.35;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.85);
+}
+
+.video-element::-webkit-media-text-track-container {
+  transition: transform var(--dur-med) var(--ease-standard);
+}
+
+.player-shell:not(.controls-hidden) .video-element::-webkit-media-text-track-container {
+  transform: translateY(-112px);
+}
+
+.player-shell.controls-hidden .video-element::-webkit-media-text-track-container {
+  transform: translateY(-20px);
+}
+
+/* Bitmap Subtitle Overlay Canvas (DVD VobSub / mp4s / subp) */
+.bitmap-subtitle-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  pointer-events: none;
+  z-index: 2;
+  transition: transform var(--dur-med) var(--ease-standard);
+}
+
+.player-shell:not(.controls-hidden) .bitmap-subtitle-canvas {
+  transform: translateY(-76px);
+}
+
+.player-shell.controls-hidden .bitmap-subtitle-canvas {
+  transform: translateY(0);
+}
+
+/* ==========================================================================
+   Empty / Launch State (ChromeOS Material You)
+   ========================================================================== */
+
+.empty-state {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px 24px 120px;
+  background:
+    radial-gradient(ellipse 70% 55% at 50% 32%, rgba(66, 133, 244, 0.11), transparent 72%),
+    var(--cros-bg);
+  transition: opacity var(--dur-med) var(--ease-standard), visibility var(--dur-med);
+}
+
+.player-shell.has-media .empty-state {
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+}
+
+.empty-card {
+  width: 100%;
+  max-width: 480px;
+  padding: 36px 32px 30px;
+  border-radius: var(--radius-xl);
+  background: var(--cros-surface-1);
+  border: 1px solid var(--cros-outline);
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.38);
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 14px;
+}
+
+.empty-brand-icon {
+  width: 64px;
+  height: 64px;
+  border-radius: 18px;
+  display: grid;
+  place-items: center;
+  background: rgba(138, 180, 248, 0.12);
+  border: 1px solid rgba(138, 180, 248, 0.22);
+  margin-bottom: 4px;
+}
+
+.empty-brand-icon img {
+  width: 44px;
+  height: 44px;
+  display: block;
+}
+
+.empty-title {
+  margin: 0;
+  font-size: 24px;
+  font-weight: 500;
+  letter-spacing: -0.02em;
+  color: var(--cros-text-primary);
+}
+
+.empty-subtitle {
+  margin: 0;
+  max-width: 360px;
+  font-size: 14px;
+  color: var(--cros-text-secondary);
+}
+
+.empty-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  margin-top: 8px;
+}
+
+.btn-primary-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 42px;
+  padding: 0 22px;
+  border-radius: var(--radius-pill);
+  background-color: var(--cros-primary);
+  color: var(--cros-on-primary);
+  font-weight: 500;
+  font-size: 14px;
+  letter-spacing: 0.01em;
+  transition: background-color var(--dur-fast) var(--ease-standard), transform var(--dur-fast) var(--ease-standard);
+}
+
+.btn-primary-pill:hover {
+  background-color: var(--cros-primary-hover);
+}
+
+.btn-primary-pill:active {
+  transform: scale(0.98);
+}
+
+.btn-tonal-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 42px;
+  padding: 0 18px;
+  border-radius: var(--radius-pill);
+  background-color: var(--cros-surface-2);
+  border: 1px solid var(--cros-outline);
+  color: var(--cros-text-primary);
+  font-weight: 500;
+  font-size: 14px;
+  transition: background-color var(--dur-fast) var(--ease-standard);
+}
+
+.btn-tonal-pill:hover {
+  background-color: var(--cros-surface-3);
+}
+
+.format-list {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 6px;
+  margin-top: 10px;
+  max-width: 390px;
+}
+
+.format-chip {
+  padding: 3px 9px;
+  border-radius: var(--radius-pill);
+  background-color: var(--cros-surface-2);
+  color: var(--cros-text-secondary);
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+/* ==========================================================================
+   Top Header Bar (ChromeOS Window Title & Status)
+   ========================================================================== */
+
+.top-bar {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 6;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: max(12px, env(titlebar-area-height, 0px)) 18px 28px;
+  background: linear-gradient(180deg, rgba(10, 12, 16, 0.78) 0%, rgba(10, 12, 16, 0.32) 60%, transparent 100%);
+  transition: opacity var(--dur-med) var(--ease-standard),
+              transform var(--dur-med) var(--ease-standard),
+              visibility var(--dur-med);
+  contain: layout style;
+}
+
+.player-shell:not(.has-media) .top-bar {
+  background: transparent;
+}
+
+.top-bar-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.brand-mark {
+  width: 28px;
+  height: 28px;
+  flex-shrink: 0;
+  display: grid;
+  place-items: center;
+}
+
+.brand-mark img {
+  width: 26px;
+  height: 26px;
+  display: block;
+}
+
+.media-title {
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--cros-text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  letter-spacing: -0.005em;
+}
+
+.top-bar-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.status-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 11px;
+  border-radius: var(--radius-pill);
+  background: rgba(24, 28, 36, 0.72);
+  border: 1px solid var(--cros-outline);
+  font-size: 12px;
+  color: var(--cros-text-secondary);
+  white-space: nowrap;
+}
+
+.status-badge[hidden] {
+  display: none;
+}
+
+.status-badge.wake-active {
+  color: var(--cros-primary);
+  border-color: rgba(138, 180, 248, 0.25);
+}
+
+.status-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+/* ==========================================================================
+   On-Screen Display (OSD) Feedback Pill & Error Banner
+   ========================================================================== */
+
+.osd-pill {
+  position: absolute;
+  top: 64px;
+  left: 50%;
+  z-index: 8;
+  transform: translate3d(-50%, -6px, 0) scale(0.96);
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 16px;
+  border-radius: var(--radius-pill);
+  background: var(--cros-surface-glass-strong);
+  border: 1px solid var(--cros-outline);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.42);
+  color: var(--cros-text-primary);
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+  max-width: calc(100% - 32px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  transition: opacity var(--dur-fast) var(--ease-standard),
+              transform var(--dur-fast) var(--ease-standard),
+              visibility var(--dur-fast);
+  contain: layout style paint;
+}
+
+.osd-pill.visible {
+  opacity: 1;
+  visibility: visible;
+  transform: translate3d(-50%, 0, 0) scale(1);
+}
+
+.osd-pill svg {
+  width: 16px;
+  height: 16px;
+  color: var(--cros-primary);
+  flex-shrink: 0;
+}
+
+.error-banner {
+  position: absolute;
+  top: 64px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 9;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  max-width: min(540px, calc(100% - 32px));
+  padding: 12px 16px;
+  border-radius: var(--radius-lg);
+  background: var(--cros-error-bg);
+  border: 1px solid rgba(242, 139, 130, 0.32);
+  color: #fce8e6;
+  font-size: 13px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+}
+
+.error-banner[hidden] {
+  display: none;
+}
+
+.error-dismiss {
+  flex-shrink: 0;
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  color: #fce8e6;
+}
+
+.error-dismiss:hover {
+  background: rgba(255, 255, 255, 0.14);
+}
+
+/* ==========================================================================
+   Bottom Control Panel (ChromeOS Floating Media Dock)
+   ========================================================================== */
+
+.controls-container {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 7;
+  padding: 36px 16px 14px;
+  background: linear-gradient(0deg, rgba(10, 12, 16, 0.86) 0%, rgba(10, 12, 16, 0.45) 60%, transparent 100%);
+  transition: opacity var(--dur-med) var(--ease-standard),
+              transform var(--dur-med) var(--ease-standard),
+              visibility var(--dur-med);
+  contain: layout style;
+}
+
+.player-shell:not(.has-media) .controls-container {
+  background: transparent;
+}
+
+.controls-dock {
+  width: 100%;
+  max-width: 1120px;
+  margin: 0 auto;
+  padding: 10px 14px 10px;
+  border-radius: var(--radius-lg);
+  background: var(--cros-surface-glass);
+  border: 1px solid var(--cros-outline);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.42);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  backdrop-filter: blur(18px) saturate(135%);
+  -webkit-backdrop-filter: blur(18px) saturate(135%);
+}
+
+/* Disable backdrop-filter when hidden to save compositor GPU/battery */
+.player-shell.controls-hidden .controls-dock {
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+/* Row 1: Action Buttons */
+.controls-actions-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.controls-group {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.icon-btn {
+  position: relative;
+  width: 36px;
+  height: 36px;
+  border-radius: var(--radius-pill);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--cros-text-primary);
+  transition: background-color var(--dur-fast) var(--ease-standard),
+              color var(--dur-fast) var(--ease-standard),
+              transform var(--dur-fast) var(--ease-standard);
+}
+
+.icon-btn:hover {
+  background-color: var(--cros-state-hover);
+}
+
+.icon-btn:active {
+  background-color: var(--cros-state-active);
+  transform: scale(0.94);
+}
+
+.icon-btn.is-active {
+  background-color: rgba(138, 180, 248, 0.18);
+  color: var(--cros-primary);
+}
+
+.icon-btn svg {
+  width: 20px;
+  height: 20px;
+  display: block;
+}
+
+.play-btn {
+  width: 40px;
+  height: 36px;
+  border-radius: var(--radius-pill);
+  background-color: var(--cros-primary);
+  color: var(--cros-on-primary);
+  margin-right: 2px;
+}
+
+.play-btn:hover {
+  background-color: var(--cros-primary-hover);
+}
+
+.play-btn:active {
+  transform: scale(0.95);
+}
+
+.play-btn svg {
+  width: 22px;
+  height: 22px;
+}
+
+/* Volume Cluster */
+.volume-cluster {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding-right: 6px;
+}
+
+.volume-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 78px;
+  height: 4px;
+  border-radius: var(--radius-pill);
+  background: linear-gradient(
+    to right,
+    var(--cros-primary) 0%,
+    var(--cros-primary) var(--vol-pct, 100%),
+    rgba(232, 237, 245, 0.22) var(--vol-pct, 100%),
+    rgba(232, 237, 245, 0.22) 100%
+  );
+  cursor: pointer;
+  outline: none;
+}
+
+.volume-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 13px;
+  height: 13px;
+  border-radius: 50%;
+  background: var(--cros-primary);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.5);
+  transition: transform var(--dur-fast) var(--ease-standard);
+}
+
+.volume-slider::-webkit-slider-thumb:hover {
+  transform: scale(1.18);
+}
+
+.volume-slider::-moz-range-thumb {
+  width: 13px;
+  height: 13px;
+  border: none;
+  border-radius: 50%;
+  background: var(--cros-primary);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.5);
+}
+
+/* Compact Aspect Ratio / Track Pill Buttons on Right */
+.pill-toggle-btn {
+  height: 32px;
+  padding: 0 10px;
+  border-radius: var(--radius-pill);
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--cros-text-secondary);
+  transition: background-color var(--dur-fast) var(--ease-standard), color var(--dur-fast) var(--ease-standard);
+}
+
+.pill-toggle-btn:hover {
+  background-color: var(--cros-state-hover);
+  color: var(--cros-text-primary);
+}
+
+.pill-toggle-btn.is-active {
+  background-color: rgba(138, 180, 248, 0.16);
+  color: var(--cros-primary);
+}
+
+.pill-toggle-btn svg {
+  width: 17px;
+  height: 17px;
+}
+
+/* ==========================================================================
+   Row 2 (Bottom): Current Time | Scrub Progress Bar | Total Time | Open File
+   ========================================================================== */
+
+.timeline-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 34px;
+}
+
+.time-label {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  color: var(--cros-text-primary);
+  min-width: 44px;
+  letter-spacing: 0.01em;
+  flex-shrink: 0;
+}
+
+.time-current {
+  text-align: left;
+}
+
+.time-total {
+  text-align: right;
+  color: var(--cros-text-secondary);
+}
+
+/* Scrubbable Progress Bar (GPU scaleX — Zero Reflow!) */
+.progress-bar-wrap {
+  position: relative;
+  flex: 1;
+  height: 28px;
+  display: flex;
+  align-items: center;
+  cursor: pointer;
+  touch-action: none;
+}
+
+.progress-track {
+  position: relative;
+  width: 100%;
+  height: 5px;
+  border-radius: var(--radius-pill);
+  background-color: rgba(232, 237, 245, 0.2);
+  overflow: hidden;
+  transition: height var(--dur-fast) var(--ease-standard);
+}
+
+.progress-bar-wrap:hover .progress-track,
+.progress-bar-wrap.scrubbing .progress-track {
+  height: 7px;
+}
+
+.progress-buffered,
+.progress-played {
+  position: absolute;
+  inset: 0;
+  transform-origin: left center;
+  transform: scaleX(0);
+  will-change: transform;
+  border-radius: var(--radius-pill);
+}
+
+.progress-buffered {
+  background-color: rgba(232, 237, 245, 0.28);
+}
+
+.progress-played {
+  background-color: var(--cros-primary);
+}
+
+.progress-thumb {
+  position: absolute;
+  left: 0;
+  top: 50%;
+  width: 14px;
+  height: 14px;
+  margin-left: -7px;
+  margin-top: -7px;
+  border-radius: 50%;
+  background-color: var(--cros-primary-hover);
+  box-shadow: 0 1px 6px rgba(0, 0, 0, 0.55);
+  transform: translate3d(0, 0, 0) scale(0.75);
+  opacity: 0;
+  pointer-events: none;
+  will-change: transform, opacity;
+  transition: opacity var(--dur-fast) var(--ease-standard), transform 90ms var(--ease-standard);
+}
+
+.progress-bar-wrap:hover .progress-thumb,
+.progress-bar-wrap.scrubbing .progress-thumb,
+.progress-bar-wrap:focus-visible .progress-thumb {
+  opacity: 1;
+  transform: translate3d(var(--thumb-x, 0px), 0, 0) scale(1);
+}
+
+.progress-bar-wrap:not(:hover):not(.scrubbing):not(:focus-visible) .progress-thumb {
+  transform: translate3d(var(--thumb-x, 0px), 0, 0) scale(0.7);
+}
+
+.progress-tooltip {
+  position: absolute;
+  bottom: 28px;
+  left: 0;
+  transform: translate3d(var(--tip-x, 0px), 0, 0) translateX(-50%);
+  padding: 4px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--cros-surface-glass-strong);
+  border: 1px solid var(--cros-outline);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--cros-text-primary);
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 100ms var(--ease-standard);
+  white-space: nowrap;
+}
+
+.progress-bar-wrap.show-tooltip .progress-tooltip {
+  opacity: 1;
+}
+
+/* Open File Picker Button — Bottom Far Right (Right of Total Time) */
+.open-file-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 12px;
+  border-radius: var(--radius-pill);
+  background-color: var(--cros-primary-container);
+  color: var(--cros-on-primary-container);
+  font-size: 12px;
+  font-weight: 500;
+  flex-shrink: 0;
+  margin-left: 2px;
+  transition: background-color var(--dur-fast) var(--ease-standard),
+              transform var(--dur-fast) var(--ease-standard);
+}
+
+.open-file-btn:hover {
+  background-color: #005b92;
+}
+
+.open-file-btn:active {
+  transform: scale(0.96);
+}
+
+.open-file-btn svg {
+  width: 17px;
+  height: 17px;
+}
+
+/* ==========================================================================
+   Drag & Drop Overlay
+   ========================================================================== */
+
+.drop-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 12;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: rgba(11, 15, 23, 0.8);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition: opacity var(--dur-fast) var(--ease-standard), visibility var(--dur-fast);
+}
+
+.drop-overlay.active {
+  opacity: 1;
+  visibility: visible;
+}
+
+.drop-box {
+  padding: 36px 48px;
+  border-radius: var(--radius-xl);
+  border: 2px dashed var(--cros-primary);
+  background: rgba(23, 29, 41, 0.92);
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+}
+
+.drop-box svg {
+  width: 44px;
+  height: 44px;
+  color: var(--cros-primary);
+}
+
+.drop-box-title {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 500;
+}
+
+.drop-box-sub {
+  margin: 0;
+  font-size: 13px;
+  color: var(--cros-text-secondary);
+}
+
+/* ==========================================================================
+   Keyboard Shortcuts Modal Dialog
+   ========================================================================== */
+
+.shortcuts-modal {
+  position: fixed;
+  inset: 0;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: rgba(6, 8, 12, 0.68);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+}
+
+.shortcuts-modal[hidden] {
+  display: none;
+}
+
+.shortcuts-card {
+  width: 100%;
+  max-width: 520px;
+  max-height: min(84vh, 620px);
+  overflow-y: auto;
+  border-radius: var(--radius-xl);
+  background: var(--cros-surface-1);
+  border: 1px solid var(--cros-outline);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
+  padding: 22px 24px 24px;
+}
+
+.shortcuts-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 16px;
+}
+
+.shortcuts-header h2 {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 500;
+}
+
+.shortcuts-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 8px 18px;
+}
+
+.shortcut-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 10px;
+  border-radius: var(--radius-md);
+  background: var(--cros-surface-2);
+  font-size: 13px;
+}
+
+.shortcut-desc {
+  color: var(--cros-text-secondary);
+}
+
+.shortcut-keys {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 24px;
+  height: 24px;
+  padding: 0 7px;
+  border-radius: 6px;
+  background: var(--cros-surface-3);
+  border: 1px solid rgba(232, 237, 245, 0.16);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--cros-text-primary);
+}
+
+.shortcuts-footnote {
+  margin: 16px 0 0;
+  font-size: 12px;
+  color: var(--cros-text-muted);
+}
+
+/* Audio Track Flag Pop-up Card */
+.flag-card {
+  max-width: 570px;
+}
+
+.flag-desc {
+  margin: 0 0 14px;
+  font-size: 13.5px;
+  color: var(--cros-text-secondary);
+  line-height: 1.5;
+}
+
+.flag-url-box {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 8px 8px 12px;
+  border-radius: var(--radius-md);
+  background: var(--cros-surface-2);
+  border: 1px solid var(--cros-outline);
+  margin-bottom: 14px;
+}
+
+.flag-url-text {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--cros-primary);
+  overflow-x: auto;
+  scrollbar-width: none;
+  white-space: nowrap;
+  user-select: all;
+  -webkit-user-select: all;
+}
+
+.flag-url-text::-webkit-scrollbar {
+  display: none;
+}
+
+.flag-copy-btn {
+  height: 32px;
+  padding: 0 14px;
+  font-size: 12.5px;
+  flex-shrink: 0;
+}
+
+.flag-steps {
+  margin: 0 0 18px;
+  padding-left: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--cros-text-secondary);
+}
+
+.flag-steps strong {
+  color: var(--cros-text-primary);
+  font-weight: 500;
+}
+
+.flag-actions {
+  display: flex;
+  justify-content: flex-end;
+}
+
+/* ==========================================================================
+   Responsive Adjustments
+   ========================================================================== */
+
+@media (max-width: 680px) {
+  .controls-container {
+    padding: 24px 10px 10px;
+  }
+
+  .controls-dock {
+    padding: 8px 10px;
+    gap: 6px;
+  }
+
+  .volume-slider {
+    width: 54px;
+  }
+
+  .pill-toggle-btn .btn-label,
+  .open-file-btn .btn-label {
+    display: none;
+  }
+
+  .pill-toggle-btn {
+    padding: 0 8px;
+  }
+
+  .open-file-btn {
+    width: 34px;
+    padding: 0;
+  }
+
+  .time-label {
+    min-width: 38px;
+    font-size: 11px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+  }
+}

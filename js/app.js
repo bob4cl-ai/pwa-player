@@ -1,0 +1,1364 @@
+/**
+ * PWA Player — Core Application Controller
+ *
+ * Design goals:
+ * - Zero framework overhead, zero idle requestAnimationFrame loops, passive listeners
+ * - GPU-composited transforms for timeline scrubbing & auto-hiding controls
+ * - Full keyboard control matching ChromeOS / desktop video player ergonomics
+ * - OS file manager integration (launchQueue / file_handlers) & drag-and-drop
+ * - Embedded subtitle extraction (MP4/M4V/MOV & MKV/WebM) + external .vtt/.srt support
+ * - Human-readable audio & subtitle language names (English, Spanish, French, etc.)
+ * - Screen Wake Lock while actively playing (releasing on pause/end/critical battery)
+ */
+
+import { WakeLockManager } from './wakelock.js';
+import { SubtitleTrackManager, isSubtitleFile } from './subtitles.js';
+import { inspectContainerTracks } from './container-tracks.js';
+import {
+  formatTrackDisplayName,
+  formatCompactPillLabel,
+  normalizeLanguageCode
+} from './languages.js';
+
+const SUPPORTED_VIDEO_EXTENSIONS = [
+  '.m4v', '.mp4', '.webm', '.mkv', '.mov', '.avi', '.divx', '.mpg', '.mpeg'
+];
+
+const VIDEO_EXT_RE = /\.(m4v|mp4|webm|mkv|mov|avi|divx|mpg|mpeg)$/i;
+const CHROME_AUDIO_FLAG_URL = 'chrome://flags/#enable-experimental-web-platform-features';
+
+const ASPECT_RATIOS = [
+  { id: 'fit', label: 'Fit (Original)', shortLabel: 'Fit', className: 'aspect-fit' },
+  { id: 'fill', label: 'Fill (Crop)', shortLabel: 'Fill', className: 'aspect-fill' },
+  { id: '16-9', label: '16:9', shortLabel: '16:9', className: 'aspect-16-9' },
+  { id: '4-3', label: '4:3', shortLabel: '4:3', className: 'aspect-4-3' },
+  { id: '21-9', label: '21:9 (Cinema)', shortLabel: '21:9', className: 'aspect-21-9' },
+  { id: 'stretch', label: 'Stretch', shortLabel: 'Stretch', className: 'aspect-stretch' }
+];
+
+const IDLE_HIDE_DELAY_MS = 2400;
+const OSD_DURATION_MS = 1800;
+const VOLUME_STEP = 0.05;
+const SKIP_SHORT_SEC = 10;
+const SKIP_LONG_SEC = 30;
+
+// DOM Elements
+const shell = document.getElementById('player-shell');
+const video = document.getElementById('video-player');
+const bitmapSubtitleCanvas = document.getElementById('bitmap-subtitle-canvas');
+const videoStage = document.getElementById('video-stage');
+const controlsContainer = document.getElementById('controls-container');
+const topBar = document.getElementById('top-bar');
+const mediaTitle = document.getElementById('media-title');
+const metaBadge = document.getElementById('meta-badge');
+const wakeLockBadge = document.getElementById('wakelock-badge');
+
+const playPauseBtn = document.getElementById('play-pause-btn');
+const iconPlay = document.getElementById('icon-play');
+const iconPause = document.getElementById('icon-pause');
+const skipBackBtn = document.getElementById('skip-back-btn');
+const skipForwardBtn = document.getElementById('skip-forward-btn');
+const muteBtn = document.getElementById('mute-btn');
+const iconVolHigh = document.getElementById('icon-vol-high');
+const iconVolMuted = document.getElementById('icon-vol-muted');
+const volumeSlider = document.getElementById('volume-slider');
+
+const subtitleBtn = document.getElementById('subtitle-btn');
+const subtitleLabel = document.getElementById('subtitle-label');
+const audioTrackBtn = document.getElementById('audio-track-btn');
+const audioLabel = document.getElementById('audio-label');
+const aspectRatioBtn = document.getElementById('aspect-ratio-btn');
+const aspectLabel = document.getElementById('aspect-label');
+const fullscreenBtn = document.getElementById('fullscreen-btn');
+const iconFsEnter = document.getElementById('icon-fs-enter');
+const iconFsExit = document.getElementById('icon-fs-exit');
+
+const progressBar = document.getElementById('progress-bar');
+const progressBuffered = document.getElementById('progress-buffered');
+const progressPlayed = document.getElementById('progress-played');
+const progressThumb = document.getElementById('progress-thumb');
+const progressTooltip = document.getElementById('progress-tooltip');
+const currentTimeEl = document.getElementById('current-time');
+const totalTimeEl = document.getElementById('total-time');
+
+const openFileBtn = document.getElementById('open-file-btn');
+const emptyOpenBtn = document.getElementById('empty-open-btn');
+const fileInput = document.getElementById('file-input');
+const dropOverlay = document.getElementById('drop-overlay');
+
+const osdPill = document.getElementById('osd-pill');
+const errorBanner = document.getElementById('error-banner');
+const errorMessage = document.getElementById('error-message');
+const errorDismissBtn = document.getElementById('error-dismiss-btn');
+
+const shortcutsBtn = document.getElementById('shortcuts-btn');
+const emptyShortcutsBtn = document.getElementById('empty-shortcuts-btn');
+const shortcutsModal = document.getElementById('shortcuts-modal');
+const shortcutsCloseBtn = document.getElementById('shortcuts-close-btn');
+
+const audioFlagModal = document.getElementById('audio-flag-modal');
+const audioFlagCloseBtn = document.getElementById('audio-flag-close-btn');
+const audioFlagOkBtn = document.getElementById('audio-flag-ok-btn');
+const copyFlagUrlBtn = document.getElementById('copy-flag-url-btn');
+const copyFlagLabel = document.getElementById('copy-flag-label');
+
+// Application State
+let currentObjectUrl = null;
+let currentFileName = '';
+let currentLoadSeq = 0;
+let currentContainerMeta = null;
+let hasMedia = false;
+let aspectIndex = 0;
+let lastNonZeroVolume = 1;
+let isScrubbing = false;
+let scrubRafId = 0;
+let pendingScrubRatio = null;
+let progressBarWidth = 0;
+let idleTimerId = 0;
+let osdTimerId = 0;
+let copyResetTimerId = 0;
+let dragDepth = 0;
+let pointerInsideControls = false;
+let lastDisplayedSecond = -1;
+
+// Subsystems
+const subtitleManager = new SubtitleTrackManager(video, bitmapSubtitleCanvas, () => {
+  updateSubtitleUI();
+});
+const wakeLock = new WakeLockManager((active) => {
+  wakeLockBadge.hidden = !active;
+});
+
+/* ==========================================================================
+   Utilities
+   ========================================================================== */
+
+function clamp(value, min, max) {
+  return value < min ? min : (value > max ? max : value);
+}
+
+/**
+ * Format seconds as M:SS or H:MM:SS.
+ * @param {number} seconds
+ * @returns {string}
+ */
+function formatTime(seconds) {
+  if (!Number.isFinite(seconds) || seconds < 0) return '0:00';
+  const totalSec = Math.floor(seconds);
+  const hrs = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  const secStr = secs < 10 ? `0${secs}` : `${secs}`;
+  if (hrs > 0) {
+    const minStr = mins < 10 ? `0${mins}` : `${mins}`;
+    return `${hrs}:${minStr}:${secStr}`;
+  }
+  return `${mins}:${secStr}`;
+}
+
+/**
+ * Show a brief On-Screen Display (OSD) status pill.
+ * @param {string} text
+ */
+function showOSD(text) {
+  osdPill.textContent = text;
+  osdPill.classList.add('visible');
+  window.clearTimeout(osdTimerId);
+  osdTimerId = window.setTimeout(() => {
+    osdPill.classList.remove('visible');
+  }, OSD_DURATION_MS);
+}
+
+function showError(message) {
+  errorMessage.textContent = message;
+  errorBanner.hidden = false;
+}
+
+function hideError() {
+  errorBanner.hidden = true;
+}
+
+function isFullscreen() {
+  return Boolean(document.fullscreenElement || document.webkitFullscreenElement);
+}
+
+function isAnyModalOpen() {
+  return !shortcutsModal.hidden || !audioFlagModal.hidden;
+}
+
+/* ==========================================================================
+   Controls Auto-Hide (Fullscreen & Idle Playback)
+   ========================================================================== */
+
+function clearIdleTimer() {
+  if (idleTimerId) {
+    window.clearTimeout(idleTimerId);
+    idleTimerId = 0;
+  }
+}
+
+function showControls(scheduleAutoHide = true) {
+  shell.classList.remove('controls-hidden');
+  clearIdleTimer();
+
+  if (scheduleAutoHide && shouldAutoHideControls()) {
+    idleTimerId = window.setTimeout(() => {
+      if (shouldAutoHideControls()) {
+        shell.classList.add('controls-hidden');
+      }
+    }, IDLE_HIDE_DELAY_MS);
+  }
+}
+
+function hideControlsImmediately() {
+  clearIdleTimer();
+  if (shouldAutoHideControls()) {
+    shell.classList.add('controls-hidden');
+  }
+}
+
+function shouldAutoHideControls() {
+  if (!hasMedia) return false;
+  if (video.paused || video.ended) return false;
+  if (isScrubbing || pointerInsideControls) return false;
+  if (isAnyModalOpen()) return false;
+  return true;
+}
+
+/* ==========================================================================
+   Media Loading & File Handling (Picker, Drag-and-Drop, OS File Handlers)
+   ========================================================================== */
+
+function revokeCurrentMedia() {
+  if (currentObjectUrl) {
+    URL.revokeObjectURL(currentObjectUrl);
+    currentObjectUrl = null;
+  }
+  currentContainerMeta = null;
+  subtitleManager.clear();
+}
+
+function isLikelyVideoFile(file) {
+  if (!file) return false;
+  if (file.type && file.type.startsWith('video/')) return true;
+  return VIDEO_EXT_RE.test(file.name);
+}
+
+/**
+ * Inspect container metadata asynchronously for audio track languages and embedded subtitles.
+ * Never blocks video playback startup.
+ * @param {File} file
+ * @param {number} loadSeq
+ */
+async function loadContainerMetadata(file, loadSeq) {
+  const meta = await inspectContainerTracks(file);
+  if (loadSeq !== currentLoadSeq || !meta) return;
+
+  currentContainerMeta = meta;
+  updateAudioTrackUI();
+
+  if (meta.subtitleTracks && meta.subtitleTracks.length > 0) {
+    subtitleManager.attachEmbeddedTracks(file, meta);
+  }
+  updateSubtitleUI();
+}
+
+/**
+ * Load a local video File into the <video> element and begin playback.
+ * @param {File} file
+ */
+async function loadVideoFile(file) {
+  if (!file) return;
+
+  if (isSubtitleFile(file)) {
+    if (!hasMedia) {
+      showOSD('Open a video first, then drop subtitles');
+      return;
+    }
+    try {
+      const label = await subtitleManager.addSubtitleFile(file);
+      updateSubtitleUI();
+      showOSD(`Subtitles: ${label}`);
+    } catch {
+      showError('Could not read the subtitle file.');
+    }
+    return;
+  }
+
+  hideError();
+  revokeCurrentMedia();
+
+  const loadSeq = ++currentLoadSeq;
+  currentFileName = file.name || 'Untitled video';
+  currentObjectUrl = URL.createObjectURL(file);
+  hasMedia = true;
+  lastDisplayedSecond = -1;
+
+  shell.classList.add('has-media');
+  mediaTitle.textContent = currentFileName;
+  document.title = `${currentFileName} — PWA Player`;
+  metaBadge.hidden = true;
+
+  // Reset timeline visuals cleanly before metadata loads
+  currentTimeEl.textContent = '0:00';
+  totalTimeEl.textContent = '0:00';
+  setProgressVisual(0);
+  progressBuffered.style.transform = 'scaleX(0)';
+
+  video.src = currentObjectUrl;
+  video.load();
+
+  // Extract container audio language metadata & embedded subtitles in parallel
+  loadContainerMetadata(file, loadSeq);
+
+  updateMediaSessionMetadata(currentFileName);
+  updateSubtitleUI();
+  updateAudioTrackUI();
+  showControls(true);
+
+  try {
+    await video.play();
+  } catch (err) {
+    // Autoplay may be deferred if not triggered by direct user gesture (e.g. file launch);
+    // controls remain visible so the user can press Space/k or Play.
+    if (err && err.name !== 'AbortError') {
+      updatePlayPauseUI();
+    }
+  }
+}
+
+/**
+ * Handle multiple dropped/selected files (e.g., a video + matching .srt/.vtt file together).
+ * @param {FileList | File[]} files
+ */
+async function handleIncomingFiles(files) {
+  const list = Array.from(files || []);
+  if (list.length === 0) return;
+
+  const videoFile = list.find(isLikelyVideoFile) || list.find((f) => !isSubtitleFile(f));
+  const subtitleFiles = list.filter(isSubtitleFile);
+
+  if (videoFile) {
+    await loadVideoFile(videoFile);
+  }
+
+  for (const subFile of subtitleFiles) {
+    if (hasMedia) {
+      try {
+        const label = await subtitleManager.addSubtitleFile(subFile);
+        updateSubtitleUI();
+        showOSD(`Subtitles: ${label}`);
+      } catch {
+        showError(`Could not load subtitle file: ${subFile.name}`);
+      }
+    } else {
+      showOSD('Open a video file first to attach subtitles');
+    }
+  }
+}
+
+/**
+ * Open OS native file picker (prefers File System Access API, falls back to <input type="file">).
+ */
+async function openFilePicker() {
+  if (typeof window.showOpenFilePicker === 'function') {
+    try {
+      const handles = await window.showOpenFilePicker({
+        multiple: true,
+        excludeAcceptAllOption: false,
+        types: [
+          {
+            description: 'Video files',
+            accept: {
+              'video/mp4': ['.mp4', '.m4v'],
+              'video/x-m4v': ['.m4v'],
+              'video/webm': ['.webm'],
+              'video/x-matroska': ['.mkv'],
+              'video/quicktime': ['.mov'],
+              'video/x-msvideo': ['.avi', '.divx'],
+              'video/divx': ['.divx'],
+              'video/mpeg': ['.mpg', '.mpeg']
+            }
+          },
+          {
+            description: 'Subtitle files',
+            accept: {
+              'text/vtt': ['.vtt'],
+              'application/x-subrip': ['.srt']
+            }
+          }
+        ]
+      });
+      if (handles && handles.length > 0) {
+        const files = await Promise.all(handles.map((h) => h.getFile()));
+        await handleIncomingFiles(files);
+      }
+      return;
+    } catch (err) {
+      if (err && err.name === 'AbortError') return;
+      // Fall back to standard file input if picker API is blocked in current context
+    }
+  }
+
+  fileInput.value = '';
+  fileInput.click();
+}
+
+/**
+ * Register OS File Manager Launch Queue consumer (Web App File Handling API).
+ */
+function initLaunchQueue() {
+  if ('launchQueue' in window && typeof window.launchQueue.setConsumer === 'function') {
+    window.launchQueue.setConsumer(async (launchParams) => {
+      if (!launchParams || !launchParams.files || launchParams.files.length === 0) {
+        return;
+      }
+      try {
+        const files = await Promise.all(launchParams.files.map((handle) => handle.getFile()));
+        await handleIncomingFiles(files);
+      } catch {
+        showError('Unable to read the file launched from the file manager.');
+      }
+    });
+  }
+}
+
+/* ==========================================================================
+   Audio & Subtitle Track Metadata Helpers
+   ========================================================================== */
+
+function getAudioTrackDisplayNames(audioTracks) {
+  const count = audioTracks ? audioTracks.length : 0;
+  const metaList = currentContainerMeta && Array.isArray(currentContainerMeta.audioTracks)
+    ? currentContainerMeta.audioTracks
+    : [];
+
+  // Resolve languages first so we know if multiple tracks share the same language
+  const resolved = [];
+  const langCounts = new Map();
+
+  for (let i = 0; i < count; i++) {
+    const track = audioTracks[i];
+    const meta = metaList[i] || null;
+    const rawLang = (track.language && track.language.trim()) || (meta && meta.language) || '';
+    const normLang = normalizeLanguageCode(rawLang);
+    if (normLang) {
+      langCounts.set(normLang, (langCounts.get(normLang) || 0) + 1);
+    }
+    resolved.push({
+      language: rawLang,
+      normLang,
+      label: (track.label && track.label.trim()) || (meta && meta.label) || ''
+    });
+  }
+
+  return resolved.map((entry, idx) => formatTrackDisplayName({
+    language: entry.language,
+    label: entry.label,
+    index: idx,
+    duplicateLanguage: Boolean(entry.normLang && (langCounts.get(entry.normLang) || 0) > 1),
+    kind: 'audio'
+  }));
+}
+
+function getAllSubtitleTracks() {
+  return Array.from(video.textTracks || []).filter(
+    (t) => t.kind === 'subtitles' || t.kind === 'captions' || t.kind === ''
+  );
+}
+
+function getSubtitleTrackDisplayNames(tracks) {
+  const langCounts = new Map();
+  const entries = tracks.map((track) => {
+    const info = subtitleManager.getTrackInfo(track);
+    const rawLang = (track.language && track.language.trim()) || (info && info.language) || '';
+    const normLang = normalizeLanguageCode(rawLang);
+    if (normLang) langCounts.set(normLang, (langCounts.get(normLang) || 0) + 1);
+    return {
+      info,
+      language: rawLang,
+      normLang,
+      label: (info && info.displayName) || (track.label && track.label.trim()) || ''
+    };
+  });
+
+  return entries.map((entry, idx) => {
+    if (entry.info && entry.info.displayName) {
+      return entry.info.displayName;
+    }
+    return formatTrackDisplayName({
+      language: entry.language,
+      label: entry.label,
+      index: idx,
+      duplicateLanguage: Boolean(entry.normLang && (langCounts.get(entry.normLang) || 0) > 1),
+      kind: 'subtitle'
+    });
+  });
+}
+
+/* ==========================================================================
+   Playback Actions & Track / Aspect Ratio Cycling
+   ========================================================================== */
+
+async function togglePlayPause() {
+  if (!hasMedia) {
+    openFilePicker();
+    return;
+  }
+  if (video.paused || video.ended) {
+    try {
+      await video.play();
+      showOSD('Play');
+    } catch {
+      showError('Unable to start playback for this file.');
+    }
+  } else {
+    video.pause();
+    showOSD('Paused');
+  }
+}
+
+function skipBy(deltaSeconds) {
+  if (!hasMedia || !Number.isFinite(video.duration)) return;
+  const target = clamp(video.currentTime + deltaSeconds, 0, video.duration);
+  video.currentTime = target;
+  updateTimelineUI(target);
+  const sign = deltaSeconds > 0 ? '+' : '';
+  showOSD(`${sign}${deltaSeconds}s · ${formatTime(target)}`);
+}
+
+function adjustVolume(delta) {
+  const baseVol = video.muted ? 0 : video.volume;
+  const nextVol = clamp(Math.round((baseVol + delta) * 100) / 100, 0, 1);
+  video.volume = nextVol;
+  if (nextVol > 0) {
+    lastNonZeroVolume = nextVol;
+    if (video.muted) video.muted = false;
+  } else {
+    video.muted = true;
+  }
+  updateVolumeUI();
+  showOSD(video.muted ? 'Muted' : `Volume: ${Math.round(nextVol * 100)}%`);
+}
+
+function toggleMute() {
+  if (video.muted || video.volume === 0) {
+    video.muted = false;
+    video.volume = lastNonZeroVolume > 0 ? lastNonZeroVolume : 0.5;
+    showOSD(`Volume: ${Math.round(video.volume * 100)}%`);
+  } else {
+    lastNonZeroVolume = video.volume;
+    video.muted = true;
+    showOSD('Muted');
+  }
+  updateVolumeUI();
+}
+
+async function toggleFullscreen() {
+  try {
+    if (isFullscreen()) {
+      await exitFullscreen();
+    } else if (shell.requestFullscreen) {
+      await shell.requestFullscreen({ navigationUI: 'hide' });
+    } else if (shell.webkitRequestFullscreen) {
+      shell.webkitRequestFullscreen();
+    }
+  } catch {
+    showOSD('Fullscreen unavailable');
+  }
+}
+
+async function exitFullscreen() {
+  if (!isFullscreen()) return;
+  try {
+    if (document.exitFullscreen) {
+      await document.exitFullscreen();
+    } else if (document.webkitExitFullscreen) {
+      document.webkitExitFullscreen();
+    }
+  } catch {
+    // Ignore fullscreen exit errors
+  }
+}
+
+function cycleAspectRatio() {
+  const prev = ASPECT_RATIOS[aspectIndex];
+  aspectIndex = (aspectIndex + 1) % ASPECT_RATIOS.length;
+  const next = ASPECT_RATIOS[aspectIndex];
+
+  video.classList.remove(prev.className);
+  video.classList.add(next.className);
+  aspectLabel.textContent = next.shortLabel;
+  aspectRatioBtn.classList.toggle('is-active', aspectIndex !== 0);
+  showOSD(`Aspect Ratio: ${next.label}`);
+}
+
+/**
+ * Cycle through embedded, native, and external subtitles / closed captions + Off.
+ */
+function cycleSubtitles() {
+  const tracks = getAllSubtitleTracks();
+
+  if (tracks.length === 0) {
+    subtitleBtn.classList.remove('is-active');
+    subtitleLabel.textContent = 'CC';
+    const hasBitmapSubs = Boolean(
+      currentContainerMeta &&
+      currentContainerMeta.unsupportedSubtitleTracks &&
+      currentContainerMeta.unsupportedSubtitleTracks.length > 0
+    );
+    if (hasBitmapSubs) {
+      showOSD('Embedded image subtitles (PGS/VobSub) unsupported — drop .vtt or .srt');
+    } else {
+      showOSD('Subtitles: None embedded (drop .vtt or .srt)');
+    }
+    return;
+  }
+
+  const displayNames = getSubtitleTrackDisplayNames(tracks);
+  const currentIdx = tracks.findIndex((t) => t.mode === 'showing');
+
+  const nextIdx = currentIdx + 1;
+  if (nextIdx >= tracks.length) {
+    subtitleManager.deactivateAll();
+    updateSubtitleUI();
+    showOSD('Subtitles: Off');
+  } else {
+    const activeTrack = tracks[nextIdx];
+    subtitleManager.activateTrack(activeTrack);
+    updateSubtitleUI();
+    showOSD(`Subtitles: ${displayNames[nextIdx]} (${nextIdx + 1}/${tracks.length})`);
+  }
+}
+
+/**
+ * Cycle through audio tracks (`video.audioTracks`) displaying human-readable
+ * language names (English, Spanish, French, etc.). If `video.audioTracks` is
+ * not exposed by the browser, open the Chrome flag helper pop-up dialog.
+ */
+function cycleAudioTracks() {
+  const audioTracks = video.audioTracks;
+
+  if (!audioTracks) {
+    openAudioFlagModal();
+    return;
+  }
+
+  const count = audioTracks.length;
+  if (count === 0) {
+    showOSD('Audio: No audio tracks in this file');
+    return;
+  }
+
+  const displayNames = getAudioTrackDisplayNames(audioTracks);
+
+  if (count === 1) {
+    updateAudioTrackUI();
+    showOSD(`Audio: ${displayNames[0]} (1/1)`);
+    return;
+  }
+
+  let currentIdx = -1;
+  for (let i = 0; i < count; i++) {
+    if (audioTracks[i].enabled) {
+      currentIdx = i;
+      break;
+    }
+  }
+
+  const nextIdx = (currentIdx + 1) % count;
+  for (let i = 0; i < count; i++) {
+    audioTracks[i].enabled = i === nextIdx;
+  }
+
+  // Nudge playback position slightly so Chromium flushes the audio pipeline to the new track
+  if (!video.paused && Number.isFinite(video.currentTime)) {
+    const t = video.currentTime;
+    video.currentTime = t;
+  }
+
+  updateAudioTrackUI();
+  showOSD(`Audio: ${displayNames[nextIdx]} (${nextIdx + 1}/${count})`);
+}
+
+/* ==========================================================================
+   UI Sync Helpers (Minimal DOM Writes)
+   ========================================================================== */
+
+function updatePlayPauseUI() {
+  const playing = hasMedia && !video.paused && !video.ended;
+  iconPlay.toggleAttribute('hidden', playing);
+  iconPause.toggleAttribute('hidden', !playing);
+  playPauseBtn.setAttribute('aria-label', playing ? 'Pause' : 'Play');
+}
+
+function updateVolumeUI() {
+  const muted = video.muted || video.volume === 0;
+  const pct = muted ? 0 : Math.round(video.volume * 100);
+  iconVolHigh.toggleAttribute('hidden', muted);
+  iconVolMuted.toggleAttribute('hidden', !muted);
+  muteBtn.setAttribute('aria-label', muted ? 'Unmute' : 'Mute');
+  volumeSlider.value = String(pct);
+  volumeSlider.style.setProperty('--vol-pct', `${pct}%`);
+}
+
+function updateFullscreenUI() {
+  const fs = isFullscreen();
+  iconFsEnter.toggleAttribute('hidden', fs);
+  iconFsExit.toggleAttribute('hidden', !fs);
+  fullscreenBtn.setAttribute('aria-label', fs ? 'Exit fullscreen' : 'Enter fullscreen');
+  fullscreenBtn.classList.toggle('is-active', fs);
+
+  // Measure progress bar width once after layout transition
+  progressBarWidth = progressBar.clientWidth;
+  updateTimelineUI();
+
+  if (fs && hasMedia && !video.paused) {
+    showControls(true);
+  } else {
+    showControls(!video.paused);
+  }
+}
+
+function updateSubtitleUI() {
+  const tracks = getAllSubtitleTracks();
+  const displayNames = getSubtitleTrackDisplayNames(tracks);
+  const activeIdx = tracks.findIndex((t) => t.mode === 'showing');
+
+  if (activeIdx >= 0) {
+    const activeName = displayNames[activeIdx];
+    subtitleBtn.classList.add('is-active');
+    subtitleLabel.textContent = formatCompactPillLabel(activeName, 'CC');
+    subtitleBtn.title = `Subtitles: ${activeName} (${activeIdx + 1}/${tracks.length}) — press s to cycle`;
+  } else {
+    subtitleBtn.classList.remove('is-active');
+    subtitleLabel.textContent = 'CC';
+    subtitleBtn.title = tracks.length > 0
+      ? `${tracks.length} subtitle track${tracks.length === 1 ? '' : 's'} available — press s to show`
+      : 'Cycle subtitles / CC (s)';
+  }
+}
+
+function updateAudioTrackUI() {
+  const tracks = video.audioTracks;
+  if (!tracks || tracks.length === 0) {
+    audioTrackBtn.classList.remove('is-active');
+    audioLabel.textContent = 'Audio';
+    audioTrackBtn.title = tracks
+      ? 'Cycle audio tracks (a)'
+      : 'Enable Chrome experimental flag for audio track switching (a)';
+    return;
+  }
+
+  const displayNames = getAudioTrackDisplayNames(tracks);
+  let activeIdx = 0;
+  for (let i = 0; i < tracks.length; i++) {
+    if (tracks[i].enabled) {
+      activeIdx = i;
+      break;
+    }
+  }
+
+  const activeName = displayNames[activeIdx];
+  audioTrackBtn.classList.toggle('is-active', tracks.length > 1);
+  audioLabel.textContent = formatCompactPillLabel(activeName, 'Audio');
+  audioTrackBtn.title = `Audio: ${activeName} (${activeIdx + 1}/${tracks.length}) — press a to cycle`;
+}
+
+/**
+ * Apply progress bar scaleX and thumb translate3d (GPU-composited, zero reflow).
+ * @param {number} ratio 0..1
+ */
+function setProgressVisual(ratio) {
+  const r = clamp(ratio, 0, 1);
+  progressPlayed.style.transform = `scaleX(${r})`;
+  const width = progressBarWidth || progressBar.clientWidth || 0;
+  progressThumb.style.setProperty('--thumb-x', `${(r * width).toFixed(2)}px`);
+}
+
+function updateTimelineUI(overrideTime = null) {
+  const duration = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
+  const current = overrideTime !== null ? overrideTime : (Number.isFinite(video.currentTime) ? video.currentTime : 0);
+  const ratio = duration > 0 ? clamp(current / duration, 0, 1) : 0;
+
+  setProgressVisual(ratio);
+
+  const wholeSec = Math.floor(current);
+  if (wholeSec !== lastDisplayedSecond || overrideTime !== null) {
+    lastDisplayedSecond = wholeSec;
+    const formattedCurrent = formatTime(current);
+    const formattedTotal = formatTime(duration);
+    currentTimeEl.textContent = formattedCurrent;
+    progressBar.setAttribute('aria-valuenow', String(Math.round(ratio * 100)));
+    progressBar.setAttribute('aria-valuetext', `${formattedCurrent} of ${formattedTotal}`);
+  }
+}
+
+function updateBufferedUI() {
+  const duration = video.duration;
+  if (!Number.isFinite(duration) || duration <= 0 || video.buffered.length === 0) {
+    progressBuffered.style.transform = 'scaleX(0)';
+    return;
+  }
+  const end = video.buffered.end(video.buffered.length - 1);
+  progressBuffered.style.transform = `scaleX(${clamp(end / duration, 0, 1)})`;
+}
+
+/* ==========================================================================
+   Media Session API (Native ChromeOS Media Keys & Notification Controls)
+   ========================================================================== */
+
+function updateMediaSessionMetadata(title) {
+  if (!('mediaSession' in navigator)) return;
+  try {
+    navigator.mediaSession.metadata = new MediaMetadata({
+      title,
+      artist: 'PWA Player',
+      artwork: [
+        { src: './icons/icon-192.png', sizes: '192x192', type: 'image/png' },
+        { src: './icons/icon-512.png', sizes: '512x512', type: 'image/png' }
+      ]
+    });
+  } catch {
+    // Ignore if MediaMetadata is unavailable
+  }
+}
+
+function initMediaSession() {
+  if (!('mediaSession' in navigator)) return;
+  const safeSet = (action, handler) => {
+    try {
+      navigator.mediaSession.setActionHandler(action, handler);
+    } catch {
+      // Unsupported action on this platform
+    }
+  };
+  safeSet('play', () => video.play().catch(() => {}));
+  safeSet('pause', () => video.pause());
+  safeSet('seekbackward', () => skipBy(-SKIP_SHORT_SEC));
+  safeSet('seekforward', () => skipBy(SKIP_SHORT_SEC));
+  safeSet('seekto', (details) => {
+    if (details && Number.isFinite(details.seekTime) && Number.isFinite(video.duration)) {
+      video.currentTime = clamp(details.seekTime, 0, video.duration);
+      updateTimelineUI();
+    }
+  });
+}
+
+/* ==========================================================================
+   Progress Bar Scrubbing (Pointer Capture + Single-Shot rAF Coalescing)
+   ========================================================================== */
+
+function getRatioFromPointer(clientX) {
+  const rect = progressBar.getBoundingClientRect();
+  progressBarWidth = rect.width;
+  if (rect.width <= 0) return 0;
+  return clamp((clientX - rect.left) / rect.width, 0, 1);
+}
+
+function updateTooltipPosition(clientX) {
+  if (!hasMedia || !Number.isFinite(video.duration) || video.duration <= 0) return;
+  const rect = progressBar.getBoundingClientRect();
+  const x = clamp(clientX - rect.left, 0, rect.width);
+  const ratio = rect.width > 0 ? x / rect.width : 0;
+  progressTooltip.textContent = formatTime(ratio * video.duration);
+  progressTooltip.style.setProperty('--tip-x', `${x.toFixed(1)}px`);
+  progressBar.classList.add('show-tooltip');
+}
+
+function applyScrubRatio(ratio) {
+  if (!hasMedia || !Number.isFinite(video.duration) || video.duration <= 0) return;
+  const targetTime = ratio * video.duration;
+  updateTimelineUI(targetTime);
+  video.currentTime = targetTime;
+}
+
+progressBar.addEventListener('pointerdown', (e) => {
+  if (e.button !== 0 && e.pointerType === 'mouse') return;
+  if (!hasMedia || !Number.isFinite(video.duration) || video.duration <= 0) return;
+
+  isScrubbing = true;
+  progressBar.classList.add('scrubbing');
+  progressBar.setPointerCapture(e.pointerId);
+  clearIdleTimer();
+
+  const ratio = getRatioFromPointer(e.clientX);
+  applyScrubRatio(ratio);
+  updateTooltipPosition(e.clientX);
+});
+
+progressBar.addEventListener('pointermove', (e) => {
+  if (hasMedia && Number.isFinite(video.duration) && video.duration > 0) {
+    updateTooltipPosition(e.clientX);
+  }
+  if (!isScrubbing) return;
+
+  pendingScrubRatio = getRatioFromPointer(e.clientX);
+  if (!scrubRafId) {
+    scrubRafId = window.requestAnimationFrame(() => {
+      scrubRafId = 0;
+      if (pendingScrubRatio !== null) {
+        applyScrubRatio(pendingScrubRatio);
+        pendingScrubRatio = null;
+      }
+    });
+  }
+});
+
+function finishScrub(e) {
+  if (!isScrubbing) return;
+  isScrubbing = false;
+  progressBar.classList.remove('scrubbing');
+  if (scrubRafId) {
+    window.cancelAnimationFrame(scrubRafId);
+    scrubRafId = 0;
+  }
+  if (pendingScrubRatio !== null) {
+    applyScrubRatio(pendingScrubRatio);
+    pendingScrubRatio = null;
+  }
+  if (e && progressBar.hasPointerCapture(e.pointerId)) {
+    progressBar.releasePointerCapture(e.pointerId);
+  }
+  showControls(true);
+}
+
+progressBar.addEventListener('pointerup', finishScrub);
+progressBar.addEventListener('pointercancel', finishScrub);
+progressBar.addEventListener('pointerleave', () => {
+  if (!isScrubbing) {
+    progressBar.classList.remove('show-tooltip');
+  }
+});
+
+/* ==========================================================================
+   Modal Dialog Helpers (Shortcuts & Audio Flag Notice)
+   ========================================================================== */
+
+function openShortcutsModal() {
+  audioFlagModal.hidden = true;
+  shortcutsModal.hidden = false;
+  showControls(false);
+  shortcutsCloseBtn.focus();
+}
+
+function closeShortcutsModal() {
+  if (shortcutsModal.hidden) return;
+  shortcutsModal.hidden = true;
+  showControls(true);
+}
+
+function openAudioFlagModal() {
+  shortcutsModal.hidden = true;
+  audioFlagModal.hidden = false;
+  copyFlagLabel.textContent = 'Copy';
+  showControls(false);
+  copyFlagUrlBtn.focus();
+}
+
+function closeAudioFlagModal() {
+  if (audioFlagModal.hidden) return;
+  audioFlagModal.hidden = true;
+  showControls(true);
+}
+
+async function copyFlagUrl() {
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      await navigator.clipboard.writeText(CHROME_AUDIO_FLAG_URL);
+    } else {
+      const range = document.createRange();
+      range.selectNodeContents(document.getElementById('audio-flag-url'));
+      const sel = window.getSelection();
+      sel.removeAllRanges();
+      sel.addRange(range);
+      document.execCommand('copy');
+      sel.removeAllRanges();
+    }
+    copyFlagLabel.textContent = 'Copied!';
+    window.clearTimeout(copyResetTimerId);
+    copyResetTimerId = window.setTimeout(() => {
+      copyFlagLabel.textContent = 'Copy';
+    }, 1800);
+  } catch {
+    copyFlagLabel.textContent = 'Select & copy';
+  }
+}
+
+/* ==========================================================================
+   Event Wiring
+   ========================================================================== */
+
+// Video lifecycle events (native event-driven, zero polling!)
+video.addEventListener('loadedmetadata', () => {
+  totalTimeEl.textContent = formatTime(video.duration);
+  progressBarWidth = progressBar.clientWidth;
+  updateTimelineUI(video.currentTime);
+  updateBufferedUI();
+  updateSubtitleUI();
+  updateAudioTrackUI();
+
+  if (video.videoWidth && video.videoHeight) {
+    metaBadge.textContent = `${video.videoWidth}×${video.videoHeight}`;
+    metaBadge.hidden = false;
+  }
+});
+
+video.addEventListener('timeupdate', () => {
+  // Skip UI writes while scrubbing or when tab is hidden to save battery
+  if (document.visibilityState === 'hidden') return;
+  subtitleManager.updateBitmapOverlay(video.currentTime);
+  if (isScrubbing) return;
+  updateTimelineUI();
+});
+
+video.addEventListener('seeked', () => {
+  subtitleManager.updateBitmapOverlay(video.currentTime);
+});
+
+video.addEventListener('progress', () => {
+  if (document.visibilityState === 'hidden') return;
+  updateBufferedUI();
+});
+
+video.addEventListener('play', () => {
+  updatePlayPauseUI();
+  wakeLock.activate();
+  showControls(true);
+  if ('mediaSession' in navigator) {
+    navigator.mediaSession.playbackState = 'playing';
+  }
+});
+
+video.addEventListener('pause', () => {
+  updatePlayPauseUI();
+  wakeLock.deactivate();
+  showControls(false);
+  if ('mediaSession' in navigator) {
+    navigator.mediaSession.playbackState = 'paused';
+  }
+});
+
+video.addEventListener('ended', () => {
+  updatePlayPauseUI();
+  wakeLock.deactivate();
+  showControls(false);
+  if ('mediaSession' in navigator) {
+    navigator.mediaSession.playbackState = 'paused';
+  }
+});
+
+video.addEventListener('volumechange', updateVolumeUI);
+
+video.addEventListener('error', () => {
+  wakeLock.deactivate();
+  const code = video.error ? video.error.code : 0;
+  let msg = `Unable to play "${currentFileName}".`;
+  if (code === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED) {
+    msg = `Your browser does not natively support the video/audio codec inside "${currentFileName}". Try converting or using an MP4 (H.264/AAC) or WebM (VP9/AV1) file.`;
+  } else if (code === MediaError.MEDIA_ERR_DECODE) {
+    msg = `A decoding error occurred while playing "${currentFileName}". The file may be corrupted or use an unsupported codec.`;
+  }
+  showError(msg);
+  showControls(false);
+});
+
+// Listen for dynamically parsed native text/audio tracks
+if (video.textTracks && typeof video.textTracks.addEventListener === 'function') {
+  video.textTracks.addEventListener('addtrack', updateSubtitleUI);
+  video.textTracks.addEventListener('removetrack', updateSubtitleUI);
+  video.textTracks.addEventListener('change', updateSubtitleUI);
+}
+
+if (video.audioTracks && typeof video.audioTracks.addEventListener === 'function') {
+  video.audioTracks.addEventListener('addtrack', updateAudioTrackUI);
+  video.audioTracks.addEventListener('removetrack', updateAudioTrackUI);
+  video.audioTracks.addEventListener('change', updateAudioTrackUI);
+}
+
+// Control button clicks
+playPauseBtn.addEventListener('click', togglePlayPause);
+skipBackBtn.addEventListener('click', () => skipBy(-SKIP_SHORT_SEC));
+skipForwardBtn.addEventListener('click', () => skipBy(SKIP_SHORT_SEC));
+muteBtn.addEventListener('click', toggleMute);
+subtitleBtn.addEventListener('click', cycleSubtitles);
+audioTrackBtn.addEventListener('click', cycleAudioTracks);
+aspectRatioBtn.addEventListener('click', cycleAspectRatio);
+fullscreenBtn.addEventListener('click', toggleFullscreen);
+openFileBtn.addEventListener('click', openFilePicker);
+emptyOpenBtn.addEventListener('click', openFilePicker);
+errorDismissBtn.addEventListener('click', hideError);
+
+shortcutsBtn.addEventListener('click', openShortcutsModal);
+emptyShortcutsBtn.addEventListener('click', openShortcutsModal);
+shortcutsCloseBtn.addEventListener('click', closeShortcutsModal);
+shortcutsModal.addEventListener('click', (e) => {
+  if (e.target === shortcutsModal) closeShortcutsModal();
+});
+
+audioFlagCloseBtn.addEventListener('click', closeAudioFlagModal);
+audioFlagOkBtn.addEventListener('click', closeAudioFlagModal);
+copyFlagUrlBtn.addEventListener('click', copyFlagUrl);
+audioFlagModal.addEventListener('click', (e) => {
+  if (e.target === audioFlagModal) closeAudioFlagModal();
+});
+
+volumeSlider.addEventListener('input', () => {
+  const val = clamp(Number(volumeSlider.value) / 100, 0, 1);
+  video.volume = val;
+  video.muted = val === 0;
+  if (val > 0) lastNonZeroVolume = val;
+  updateVolumeUI();
+});
+
+fileInput.addEventListener('change', () => {
+  if (fileInput.files && fileInput.files.length > 0) {
+    handleIncomingFiles(fileInput.files);
+  }
+});
+
+// Click / double-click on video stage (play/pause & fullscreen)
+let stageClickTimer = 0;
+videoStage.addEventListener('click', (e) => {
+  if (!hasMedia) return;
+  if (e.target !== videoStage && e.target !== video) return;
+  showControls(true);
+
+  if (stageClickTimer) {
+    window.clearTimeout(stageClickTimer);
+    stageClickTimer = 0;
+    return;
+  }
+  stageClickTimer = window.setTimeout(() => {
+    stageClickTimer = 0;
+    togglePlayPause();
+  }, 210);
+});
+
+videoStage.addEventListener('dblclick', (e) => {
+  if (!hasMedia) return;
+  if (e.target !== videoStage && e.target !== video) return;
+  if (stageClickTimer) {
+    window.clearTimeout(stageClickTimer);
+    stageClickTimer = 0;
+  }
+  toggleFullscreen();
+});
+
+// Pointer activity reveals controls; hovering controls keeps them visible
+shell.addEventListener('pointermove', () => {
+  if (!hasMedia) return;
+  showControls(true);
+}, { passive: true });
+
+shell.addEventListener('pointerleave', () => {
+  if (hasMedia && !video.paused && !isScrubbing) {
+    hideControlsImmediately();
+  }
+}, { passive: true });
+
+const keepControlsOpen = () => {
+  pointerInsideControls = true;
+  showControls(false);
+};
+const allowControlsHide = () => {
+  pointerInsideControls = false;
+  showControls(true);
+};
+
+controlsContainer.addEventListener('pointerenter', keepControlsOpen, { passive: true });
+controlsContainer.addEventListener('pointerleave', allowControlsHide, { passive: true });
+topBar.addEventListener('pointerenter', keepControlsOpen, { passive: true });
+topBar.addEventListener('pointerleave', allowControlsHide, { passive: true });
+
+// Fullscreen state changes
+document.addEventListener('fullscreenchange', updateFullscreenUI);
+document.addEventListener('webkitfullscreenchange', updateFullscreenUI);
+
+// Keep progress bar width synced cleanly on window resize (no ResizeObserver polling)
+window.addEventListener('resize', () => {
+  progressBarWidth = progressBar.clientWidth;
+  updateTimelineUI();
+}, { passive: true });
+
+// Drag and Drop from OS File Manager
+window.addEventListener('dragenter', (e) => {
+  if (!e.dataTransfer || !Array.from(e.dataTransfer.types).includes('Files')) return;
+  e.preventDefault();
+  dragDepth += 1;
+  dropOverlay.classList.add('active');
+});
+
+window.addEventListener('dragover', (e) => {
+  if (!e.dataTransfer || !Array.from(e.dataTransfer.types).includes('Files')) return;
+  e.preventDefault();
+  e.dataTransfer.dropEffect = 'copy';
+});
+
+window.addEventListener('dragleave', (e) => {
+  if (!e.dataTransfer || !Array.from(e.dataTransfer.types).includes('Files')) return;
+  dragDepth = Math.max(0, dragDepth - 1);
+  if (dragDepth === 0) {
+    dropOverlay.classList.remove('active');
+  }
+});
+
+window.addEventListener('drop', (e) => {
+  e.preventDefault();
+  dragDepth = 0;
+  dropOverlay.classList.remove('active');
+  if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+    handleIncomingFiles(e.dataTransfer.files);
+  }
+});
+
+/* ==========================================================================
+   Global Keyboard Shortcuts
+   ========================================================================== */
+
+document.addEventListener('keydown', (e) => {
+  // Never hijack browser/OS shortcuts with Ctrl, Alt, or Meta modifiers
+  if (e.ctrlKey || e.altKey || e.metaKey) return;
+
+  const activeTag = document.activeElement ? document.activeElement.tagName : '';
+  const isTextInput = activeTag === 'INPUT' && document.activeElement.type !== 'range';
+  if (isTextInput || activeTag === 'TEXTAREA') return;
+
+  const key = e.key;
+  const lower = key.toLowerCase();
+
+  // Escape closes any open modal first, otherwise exits fullscreen
+  if (key === 'Escape') {
+    if (!audioFlagModal.hidden) {
+      e.preventDefault();
+      closeAudioFlagModal();
+      return;
+    }
+    if (!shortcutsModal.hidden) {
+      e.preventDefault();
+      closeShortcutsModal();
+      return;
+    }
+    if (isFullscreen()) {
+      e.preventDefault();
+      exitFullscreen();
+    }
+    return;
+  }
+
+  // ? toggles keyboard shortcuts dialog
+  if (key === '?') {
+    e.preventDefault();
+    if (shortcutsModal.hidden) openShortcutsModal();
+    else closeShortcutsModal();
+    return;
+  }
+
+  if (isAnyModalOpen()) return;
+
+  switch (lower) {
+    case 'f':
+      e.preventDefault();
+      toggleFullscreen();
+      break;
+
+    case 'k':
+      e.preventDefault();
+      togglePlayPause();
+      break;
+
+    case ' ':
+      // Prevent focused buttons from double-firing on Space
+      e.preventDefault();
+      togglePlayPause();
+      break;
+
+    case 'j':
+      e.preventDefault();
+      skipBy(-SKIP_SHORT_SEC);
+      break;
+
+    case 'l':
+      e.preventDefault();
+      skipBy(SKIP_SHORT_SEC);
+      break;
+
+    case 'r':
+      e.preventDefault();
+      cycleAspectRatio();
+      break;
+
+    case 's':
+      e.preventDefault();
+      cycleSubtitles();
+      break;
+
+    case 'a':
+      e.preventDefault();
+      cycleAudioTracks();
+      break;
+
+    case 'm':
+      e.preventDefault();
+      toggleMute();
+      break;
+
+    case 'arrowleft':
+      e.preventDefault();
+      skipBy(-SKIP_LONG_SEC);
+      break;
+
+    case 'arrowright':
+      e.preventDefault();
+      skipBy(SKIP_LONG_SEC);
+      break;
+
+    case 'arrowup':
+      e.preventDefault();
+      adjustVolume(VOLUME_STEP);
+      break;
+
+    case 'arrowdown':
+      e.preventDefault();
+      adjustVolume(-VOLUME_STEP);
+      break;
+
+    default:
+      break;
+  }
+});
+
+// Cleanup resources when page unloads
+window.addEventListener('pagehide', () => {
+  wakeLock.destroy();
+  revokeCurrentMedia();
+});
+
+/* ==========================================================================
+   PWA Service Worker Registration & Initialization
+   ========================================================================== */
+
+function registerServiceWorker() {
+  if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')) {
+    window.addEventListener('load', () => {
+      navigator.serviceWorker.register('./sw.js').catch(() => {
+        // Registration may fail if opened via file://; app still works fully.
+      });
+    }, { once: true });
+  }
+}
+
+// Initialize UI & platform integrations
+updatePlayPauseUI();
+updateVolumeUI();
+updateFullscreenUI();
+initMediaSession();
+initLaunchQueue();
+registerServiceWorker();
+
+// Expose diagnostics for testing
+window.__PWA_PLAYER__ = {
+  supportedExtensions: SUPPORTED_VIDEO_EXTENSIONS,
+  aspectRatios: ASPECT_RATIOS.map((a) => a.label),
+  wakeLock
+};
