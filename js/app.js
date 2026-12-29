@@ -611,8 +611,9 @@ function cycleAspectRatio() {
 
 /**
  * Cycle through embedded, native, and external subtitles / closed captions + Off.
+ * @param {1 | -1} [direction=1] 1 for forward (`s`), -1 for reverse (`w`)
  */
-function cycleSubtitles() {
+function cycleSubtitles(direction = 1) {
   const tracks = getAllSubtitleTracks();
 
   if (tracks.length === 0) {
@@ -633,17 +634,19 @@ function cycleSubtitles() {
 
   const displayNames = getSubtitleTrackDisplayNames(tracks);
   const currentIdx = tracks.findIndex((t) => t.mode === 'showing');
+  const totalStates = tracks.length + 1; // 0..N-1 are tracks, N is Off
+  const currentPos = currentIdx === -1 ? tracks.length : currentIdx;
+  const nextPos = (currentPos + direction + totalStates) % totalStates;
 
-  const nextIdx = currentIdx + 1;
-  if (nextIdx >= tracks.length) {
+  if (nextPos === tracks.length) {
     subtitleManager.deactivateAll();
     updateSubtitleUI();
     showOSD('Subtitles: Off');
   } else {
-    const activeTrack = tracks[nextIdx];
+    const activeTrack = tracks[nextPos];
     subtitleManager.activateTrack(activeTrack);
     updateSubtitleUI();
-    showOSD(`Subtitles: ${displayNames[nextIdx]} (${nextIdx + 1}/${tracks.length})`);
+    showOSD(`Subtitles: ${displayNames[nextPos]} (${nextPos + 1}/${tracks.length})`);
   }
 }
 
@@ -651,8 +654,9 @@ function cycleSubtitles() {
  * Cycle through audio tracks (`video.audioTracks`) displaying human-readable
  * language names (English, Spanish, French, etc.). If `video.audioTracks` is
  * not exposed by the browser, open the Chrome flag helper pop-up dialog.
+ * @param {1 | -1} [direction=1] 1 for forward (`a`), -1 for reverse (`q`)
  */
-function cycleAudioTracks() {
+function cycleAudioTracks(direction = 1) {
   const audioTracks = video.audioTracks;
 
   if (!audioTracks) {
@@ -674,7 +678,7 @@ function cycleAudioTracks() {
     return;
   }
 
-  let currentIdx = -1;
+  let currentIdx = 0;
   for (let i = 0; i < count; i++) {
     if (audioTracks[i].enabled) {
       currentIdx = i;
@@ -682,7 +686,7 @@ function cycleAudioTracks() {
     }
   }
 
-  const nextIdx = (currentIdx + 1) % count;
+  const nextIdx = (currentIdx + direction + count) % count;
   for (let i = 0; i < count; i++) {
     audioTracks[i].enabled = i === nextIdx;
   }
@@ -748,13 +752,13 @@ function updateSubtitleUI() {
     const activeName = displayNames[activeIdx];
     subtitleBtn.classList.add('is-active');
     subtitleLabel.textContent = formatCompactPillLabel(activeName, 'CC');
-    subtitleBtn.title = `Subtitles: ${activeName} (${activeIdx + 1}/${tracks.length}) — press s to cycle`;
+    subtitleBtn.title = `Subtitles: ${activeName} (${activeIdx + 1}/${tracks.length}) — press s / w to cycle`;
   } else {
     subtitleBtn.classList.remove('is-active');
     subtitleLabel.textContent = 'CC';
     subtitleBtn.title = tracks.length > 0
-      ? `${tracks.length} subtitle track${tracks.length === 1 ? '' : 's'} available — press s to show`
-      : 'Cycle subtitles / CC (s)';
+      ? `${tracks.length} subtitle track${tracks.length === 1 ? '' : 's'} available — press s / w to show`
+      : 'Cycle subtitles / CC (s forward · w reverse)';
   }
 }
 
@@ -764,8 +768,8 @@ function updateAudioTrackUI() {
     audioTrackBtn.classList.remove('is-active');
     audioLabel.textContent = 'Audio';
     audioTrackBtn.title = tracks
-      ? 'Cycle audio tracks (a)'
-      : 'Enable Chrome experimental flag for audio track switching (a)';
+      ? 'Cycle audio tracks (a forward · q reverse)'
+      : 'Enable Chrome experimental flag for audio track switching (a / q)';
     return;
   }
 
@@ -781,7 +785,7 @@ function updateAudioTrackUI() {
   const activeName = displayNames[activeIdx];
   audioTrackBtn.classList.toggle('is-active', tracks.length > 1);
   audioLabel.textContent = formatCompactPillLabel(activeName, 'Audio');
-  audioTrackBtn.title = `Audio: ${activeName} (${activeIdx + 1}/${tracks.length}) — press a to cycle`;
+  audioTrackBtn.title = `Audio: ${activeName} (${activeIdx + 1}/${tracks.length}) — press a / q to cycle`;
 }
 
 /**
@@ -1100,8 +1104,8 @@ playPauseBtn.addEventListener('click', togglePlayPause);
 skipBackBtn.addEventListener('click', () => skipBy(-SKIP_SHORT_SEC));
 skipForwardBtn.addEventListener('click', () => skipBy(SKIP_SHORT_SEC));
 muteBtn.addEventListener('click', toggleMute);
-subtitleBtn.addEventListener('click', cycleSubtitles);
-audioTrackBtn.addEventListener('click', cycleAudioTracks);
+subtitleBtn.addEventListener('click', () => cycleSubtitles(1));
+audioTrackBtn.addEventListener('click', () => cycleAudioTracks(1));
 aspectRatioBtn.addEventListener('click', cycleAspectRatio);
 fullscreenBtn.addEventListener('click', toggleFullscreen);
 openFileBtn.addEventListener('click', openFilePicker);
@@ -1316,12 +1320,22 @@ document.addEventListener('keydown', (e) => {
 
     case 's':
       e.preventDefault();
-      cycleSubtitles();
+      cycleSubtitles(1);
+      break;
+
+    case 'w':
+      e.preventDefault();
+      cycleSubtitles(-1);
       break;
 
     case 'a':
       e.preventDefault();
-      cycleAudioTracks();
+      cycleAudioTracks(1);
+      break;
+
+    case 'q':
+      e.preventDefault();
+      cycleAudioTracks(-1);
       break;
 
     case 'm':
