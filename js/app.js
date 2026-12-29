@@ -50,6 +50,7 @@ const videoStage = document.getElementById('video-stage');
 const controlsContainer = document.getElementById('controls-container');
 const topBar = document.getElementById('top-bar');
 const mediaTitle = document.getElementById('media-title');
+const loopBadge = document.getElementById('loop-badge');
 const metaBadge = document.getElementById('meta-badge');
 const wakeLockBadge = document.getElementById('wakelock-badge');
 
@@ -75,7 +76,10 @@ const iconFsExit = document.getElementById('icon-fs-exit');
 
 const progressBar = document.getElementById('progress-bar');
 const progressBuffered = document.getElementById('progress-buffered');
+const progressLoopRange = document.getElementById('progress-loop-range');
 const progressPlayed = document.getElementById('progress-played');
+const loopMarkerStart = document.getElementById('loop-marker-start');
+const loopMarkerEnd = document.getElementById('loop-marker-end');
 const progressThumb = document.getElementById('progress-thumb');
 const progressTooltip = document.getElementById('progress-tooltip');
 const currentTimeEl = document.getElementById('current-time');
@@ -123,6 +127,23 @@ let lastPointerX = -1;
 let lastPointerY = -1;
 let lastDisplayedSecond = -1;
 
+// A-B Loop, Ping-Pong & Frame-Step State
+let loopStart = null;
+let loopEnd = null;
+let pingPong = false;
+let isReversePlaying = false;
+let internalPauseForReverse = false;
+let suppressControlsOnPlay = false;
+let reverseClockTime = 0;
+let reverseLastPerfMs = 0;
+let reverseRafId = 0;
+let loopWatchId = 0;
+let loopWatchUsesVfc = false;
+let detectedFrameDuration = 1 / 30;
+let hasExactFrameDuration = false;
+let fpsSamplePrevMediaTime = -1;
+let fpsSampleVfcId = 0;
+
 // Subsystems
 const subtitleManager = new SubtitleTrackManager(video, bitmapSubtitleCanvas, () => {
   updateSubtitleUI();
@@ -156,6 +177,18 @@ function formatTime(seconds) {
     return `${hrs}:${minStr}:${secStr}`;
   }
   return `${mins}:${secStr}`;
+}
+
+/**
+ * Format seconds with millisecond precision (M:SS.mmm) for frame-accurate loop feedback.
+ * @param {number} seconds
+ * @returns {string}
+ */
+function formatPreciseTime(seconds) {
+  if (!Number.isFinite(seconds) || seconds < 0) return '0:00.000';
+  const base = formatTime(seconds);
+  const ms = Math.floor((seconds - Math.floor(seconds)) * 1000);
+  return `${base}.${String(ms).padStart(3, '0')}`;
 }
 
 /**
@@ -230,9 +263,17 @@ function hideControlsImmediately() {
   }
 }
 
+function isLoopActive() {
+  return loopStart !== null && loopEnd !== null && loopEnd > loopStart;
+}
+
+function isEffectivelyPlaying() {
+  return hasMedia && (isReversePlaying || (!video.paused && !video.ended));
+}
+
 function shouldAutoHideControls() {
   if (!hasMedia) return false;
-  if (video.paused || video.ended) return false;
+  if (!isEffectivelyPlaying()) return false;
   if (isScrubbing || pointerInsideControls) return false;
   if (isAnyModalOpen()) return false;
   return true;
@@ -243,6 +284,10 @@ function shouldAutoHideControls() {
    ========================================================================== */
 
 function revokeCurrentMedia() {
+  resetLoopState();
+  stopFpsProbe();
+  detectedFrameDuration = 1 / 30;
+  hasExactFrameDuration = false;
   if (currentObjectUrl) {
     URL.revokeObjectURL(currentObjectUrl);
     currentObjectUrl = null;
@@ -268,6 +313,11 @@ async function loadContainerMetadata(file, loadSeq) {
   if (loadSeq !== currentLoadSeq || !meta) return;
 
   currentContainerMeta = meta;
+  if (meta.videoFrameDuration > 0) {
+    detectedFrameDuration = meta.videoFrameDuration;
+    hasExactFrameDuration = true;
+    stopFpsProbe();
+  }
   updateAudioTrackUI();
 
   if (meta.subtitleTracks && meta.subtitleTracks.length > 0) {
@@ -519,6 +569,17 @@ async function togglePlayPause() {
     openFilePicker();
     return;
   }
+  if (isReversePlaying) {
+    stopReversePlayback();
+    updatePlayPauseUI();
+    wakeLock.deactivate();
+    showControls(false);
+    if ('mediaSession' in navigator) {
+      navigator.mediaSession.playbackState = 'paused';
+    }
+    showOSD('Paused');
+    return;
+  }
   if (video.paused || video.ended) {
     try {
       await video.play();
@@ -534,13 +595,348 @@ async function togglePlayPause() {
 
 function skipBy(deltaSeconds) {
   if (!hasMedia || !Number.isFinite(video.duration)) return;
+  const wasReverse = isReversePlaying;
+  if (wasReverse) {
+    stopReversePlayback();
+  }
   const target = clamp(video.currentTime + deltaSeconds, 0, video.duration);
   video.currentTime = target;
   if (!areControlsHidden()) {
     updateTimelineUI(target);
   }
+  if (wasReverse) {
+    suppressControlsOnPlay = areControlsHidden();
+    video.play().catch(() => {});
+  }
   const sign = deltaSeconds > 0 ? '+' : '';
   showOSD(`${sign}${deltaSeconds}s · ${formatTime(target)}`);
+}
+
+/* ==========================================================================
+   A-B Loop ([ / ]), Ping-Pong (p), and Paused Frame Stepping (, / .)
+   ========================================================================== */
+
+function stopFpsProbe() {
+  if (fpsSampleVfcId && typeof video.cancelVideoFrameCallback === 'function') {
+    video.cancelVideoFrameCallback(fpsSampleVfcId);
+  }
+  fpsSampleVfcId = 0;
+  fpsSamplePrevMediaTime = -1;
+}
+
+/**
+ * One-shot lightweight FPS detection for containers without parsed stts/DefaultDuration
+ * (e.g. AVI/MPG/MOV). Samples 2 consecutive frames then stops immediately.
+ */
+function startFpsProbeIfNeeded() {
+  if (hasExactFrameDuration || fpsSampleVfcId || typeof video.requestVideoFrameCallback !== 'function') {
+    return;
+  }
+  const onFrame = (_now, metadata) => {
+    fpsSampleVfcId = 0;
+    if (hasExactFrameDuration || !metadata || !Number.isFinite(metadata.mediaTime)) return;
+    if (fpsSamplePrevMediaTime >= 0) {
+      const delta = metadata.mediaTime - fpsSamplePrevMediaTime;
+      if (delta >= 1 / 120 && delta <= 1 / 8) {
+        detectedFrameDuration = delta;
+        hasExactFrameDuration = true;
+        fpsSamplePrevMediaTime = -1;
+        return;
+      }
+    }
+    fpsSamplePrevMediaTime = metadata.mediaTime;
+    if (!video.paused && !video.ended) {
+      fpsSampleVfcId = video.requestVideoFrameCallback(onFrame);
+    }
+  };
+  fpsSampleVfcId = video.requestVideoFrameCallback(onFrame);
+}
+
+function stopLoopWatcher() {
+  if (!loopWatchId) return;
+  if (loopWatchUsesVfc && typeof video.cancelVideoFrameCallback === 'function') {
+    video.cancelVideoFrameCallback(loopWatchId);
+  } else {
+    window.cancelAnimationFrame(loopWatchId);
+  }
+  loopWatchId = 0;
+  loopWatchUsesVfc = false;
+}
+
+function stopReversePlayback() {
+  if (reverseRafId) {
+    window.cancelAnimationFrame(reverseRafId);
+    reverseRafId = 0;
+  }
+  isReversePlaying = false;
+}
+
+function resetLoopState() {
+  stopLoopWatcher();
+  stopReversePlayback();
+  loopStart = null;
+  loopEnd = null;
+  pingPong = false;
+  updateLoopUI();
+}
+
+function updateLoopUI() {
+  const duration = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
+
+  if (duration > 0 && loopStart !== null) {
+    loopMarkerStart.style.left = `${(clamp(loopStart / duration, 0, 1) * 100).toFixed(3)}%`;
+    loopMarkerStart.hidden = false;
+  } else {
+    loopMarkerStart.hidden = true;
+  }
+
+  if (duration > 0 && loopEnd !== null) {
+    loopMarkerEnd.style.left = `${(clamp(loopEnd / duration, 0, 1) * 100).toFixed(3)}%`;
+    loopMarkerEnd.hidden = false;
+  } else {
+    loopMarkerEnd.hidden = true;
+  }
+
+  if (duration > 0 && isLoopActive()) {
+    const leftPct = clamp(loopStart / duration, 0, 1) * 100;
+    const widthPct = Math.max(0.4, (clamp(loopEnd / duration, 0, 1) * 100) - leftPct);
+    progressLoopRange.style.left = `${leftPct.toFixed(3)}%`;
+    progressLoopRange.style.width = `${widthPct.toFixed(3)}%`;
+    progressLoopRange.hidden = false;
+  } else {
+    progressLoopRange.hidden = true;
+  }
+
+  if (isLoopActive()) {
+    const modeLabel = pingPong ? 'Ping-Pong' : 'Loop';
+    loopBadge.textContent = `${modeLabel} ${formatTime(loopStart)}–${formatTime(loopEnd)}`;
+    loopBadge.hidden = false;
+  } else if (loopStart !== null) {
+    loopBadge.textContent = `Loop A ${formatTime(loopStart)}`;
+    loopBadge.hidden = false;
+  } else if (loopEnd !== null) {
+    loopBadge.textContent = `Loop B ${formatTime(loopEnd)}`;
+    loopBadge.hidden = false;
+  } else {
+    loopBadge.hidden = true;
+  }
+}
+
+function startLoopWatcher() {
+  stopLoopWatcher();
+  if (!isLoopActive() || video.paused || video.ended || isReversePlaying) return;
+  if (document.visibilityState === 'hidden') return;
+
+  const checkLoopBoundary = () => {
+    loopWatchId = 0;
+    if (!isLoopActive() || video.paused || isReversePlaying) return;
+
+    if (video.currentTime >= loopEnd - 0.008) {
+      if (pingPong) {
+        enterReverseLeg();
+        return;
+      }
+      video.currentTime = loopStart;
+      if (!areControlsHidden() && !isScrubbing) {
+        updateTimelineUI(loopStart);
+      }
+    }
+
+    scheduleNextWatch();
+  };
+
+  const scheduleNextWatch = () => {
+    if (!isLoopActive() || video.paused || isReversePlaying || document.visibilityState === 'hidden') {
+      return;
+    }
+    if (typeof video.requestVideoFrameCallback === 'function') {
+      loopWatchUsesVfc = true;
+      loopWatchId = video.requestVideoFrameCallback(checkLoopBoundary);
+    } else {
+      loopWatchUsesVfc = false;
+      loopWatchId = window.requestAnimationFrame(checkLoopBoundary);
+    }
+  };
+
+  scheduleNextWatch();
+}
+
+function enterReverseLeg() {
+  if (!isLoopActive() || !pingPong) return;
+  stopLoopWatcher();
+  stopReversePlayback();
+
+  isReversePlaying = true;
+  internalPauseForReverse = true;
+  video.pause();
+  internalPauseForReverse = false;
+
+  reverseClockTime = clamp(video.currentTime, loopStart, loopEnd);
+  reverseLastPerfMs = performance.now();
+  updatePlayPauseUI();
+  wakeLock.activate();
+
+  const stepReverse = (now) => {
+    reverseRafId = 0;
+    if (!isReversePlaying || !isLoopActive() || !pingPong) return;
+    if (document.visibilityState === 'hidden') return;
+
+    const dt = Math.min(0.1, Math.max(0, (now - reverseLastPerfMs) / 1000));
+    reverseLastPerfMs = now;
+    reverseClockTime -= dt;
+
+    if (reverseClockTime <= loopStart) {
+      stopReversePlayback();
+      video.currentTime = loopStart;
+      if (!areControlsHidden() && !isScrubbing) {
+        updateTimelineUI(loopStart);
+      }
+      suppressControlsOnPlay = areControlsHidden();
+      video.play().catch(() => {});
+      return;
+    }
+
+    const minSeekStep = Math.max(0.02, detectedFrameDuration * 0.8);
+    if (!video.seeking && Math.abs(video.currentTime - reverseClockTime) >= minSeekStep) {
+      video.currentTime = reverseClockTime;
+      if (!areControlsHidden() && !isScrubbing) {
+        updateTimelineUI(reverseClockTime);
+      }
+    }
+
+    reverseRafId = window.requestAnimationFrame(stepReverse);
+  };
+
+  reverseRafId = window.requestAnimationFrame(stepReverse);
+}
+
+function beginLoopPlayback() {
+  if (!isLoopActive()) return;
+  stopLoopWatcher();
+  stopReversePlayback();
+
+  video.currentTime = loopStart;
+  if (!areControlsHidden()) {
+    updateTimelineUI(loopStart);
+  }
+  suppressControlsOnPlay = areControlsHidden();
+  if (video.paused || video.ended) {
+    video.play().catch(() => {});
+  } else {
+    startLoopWatcher();
+  }
+}
+
+function stopLoopingKeepPlaying() {
+  stopLoopWatcher();
+  pingPong = false;
+  if (isReversePlaying) {
+    stopReversePlayback();
+    suppressControlsOnPlay = areControlsHidden();
+    video.play().catch(() => {});
+  }
+  updateLoopUI();
+}
+
+function toggleLoopStart() {
+  if (!hasMedia || !Number.isFinite(video.duration) || video.duration <= 0) return;
+
+  if (loopStart !== null) {
+    loopStart = null;
+    stopLoopingKeepPlaying();
+    showOSD('Loop start cleared');
+    return;
+  }
+
+  const t = clamp(video.currentTime, 0, video.duration);
+  if (loopEnd !== null) {
+    if (Math.abs(t - loopEnd) < 0.05) {
+      showOSD('Loop start and end must be distinct');
+      return;
+    }
+    if (t > loopEnd) {
+      loopStart = loopEnd;
+      loopEnd = t;
+    } else {
+      loopStart = t;
+    }
+    updateLoopUI();
+    beginLoopPlayback();
+    showOSD(`Loop: ${formatPreciseTime(loopStart)} – ${formatPreciseTime(loopEnd)}`);
+  } else {
+    loopStart = t;
+    updateLoopUI();
+    showOSD(`Loop start: ${formatPreciseTime(loopStart)}`);
+  }
+}
+
+function toggleLoopEnd() {
+  if (!hasMedia || !Number.isFinite(video.duration) || video.duration <= 0) return;
+
+  if (loopEnd !== null) {
+    loopEnd = null;
+    stopLoopingKeepPlaying();
+    showOSD('Loop end cleared');
+    return;
+  }
+
+  const t = clamp(video.currentTime, 0, video.duration);
+  if (loopStart !== null) {
+    if (Math.abs(t - loopStart) < 0.05) {
+      showOSD('Loop start and end must be distinct');
+      return;
+    }
+    if (t < loopStart) {
+      loopEnd = loopStart;
+      loopStart = t;
+    } else {
+      loopEnd = t;
+    }
+    updateLoopUI();
+    beginLoopPlayback();
+    showOSD(`Loop: ${formatPreciseTime(loopStart)} – ${formatPreciseTime(loopEnd)}`);
+  } else {
+    loopEnd = t;
+    updateLoopUI();
+    showOSD(`Loop end: ${formatPreciseTime(loopEnd)}`);
+  }
+}
+
+function togglePingPong() {
+  if (!hasMedia) return;
+  if (!isLoopActive()) {
+    showOSD('Set loop start ([) and end (]) first');
+    return;
+  }
+
+  pingPong = !pingPong;
+  updateLoopUI();
+
+  if (!pingPong && isReversePlaying) {
+    stopReversePlayback();
+    suppressControlsOnPlay = areControlsHidden();
+    video.play().catch(() => {});
+  } else if (pingPong && !video.paused && !isReversePlaying) {
+    startLoopWatcher();
+  }
+
+  showOSD(pingPong ? 'Loop: Ping-Pong On' : 'Loop: Ping-Pong Off');
+}
+
+/**
+ * Step one frame backward (-1) or forward (+1) when the video is paused.
+ * @param {1 | -1} direction
+ */
+function stepFrame(direction) {
+  if (!hasMedia || !Number.isFinite(video.duration) || video.duration <= 0) return;
+  if (isEffectivelyPlaying()) return;
+
+  const step = detectedFrameDuration || (1 / 30);
+  const target = clamp(video.currentTime + (direction * step), 0, video.duration);
+  video.currentTime = target;
+  updateTimelineUI(target);
+  const label = direction > 0 ? 'Frame +1' : 'Frame -1';
+  showOSD(`${label} · ${formatPreciseTime(target)}`);
 }
 
 function adjustVolume(delta) {
@@ -706,7 +1102,7 @@ function cycleAudioTracks(direction = 1) {
    ========================================================================== */
 
 function updatePlayPauseUI() {
-  const playing = hasMedia && !video.paused && !video.ended;
+  const playing = isEffectivelyPlaying();
   iconPlay.toggleAttribute('hidden', playing);
   iconPause.toggleAttribute('hidden', !playing);
   playPauseBtn.setAttribute('aria-label', playing ? 'Pause' : 'Play');
@@ -900,6 +1296,11 @@ progressBar.addEventListener('pointerdown', (e) => {
   if (e.button !== 0 && e.pointerType === 'mouse') return;
   if (!hasMedia || !Number.isFinite(video.duration) || video.duration <= 0) return;
 
+  if (isReversePlaying) {
+    stopReversePlayback();
+    updatePlayPauseUI();
+  }
+
   isScrubbing = true;
   progressBar.classList.add('scrubbing');
   progressBar.setPointerCapture(e.pointerId);
@@ -1020,6 +1421,7 @@ video.addEventListener('loadedmetadata', () => {
   updateBufferedUI();
   updateSubtitleUI();
   updateAudioTrackUI();
+  updateLoopUI();
 
   if (video.videoWidth && video.videoHeight) {
     metaBadge.textContent = `${video.videoWidth}×${video.videoHeight}`;
@@ -1031,6 +1433,13 @@ video.addEventListener('timeupdate', () => {
   // Skip UI writes while scrubbing, hidden tab, or hidden controls to save battery
   if (document.visibilityState === 'hidden') return;
   subtitleManager.updateBitmapOverlay(video.currentTime);
+  if (isLoopActive() && !video.paused && !isReversePlaying && video.currentTime >= loopEnd - 0.008) {
+    if (pingPong) {
+      enterReverseLeg();
+    } else {
+      video.currentTime = loopStart;
+    }
+  }
   if (isScrubbing || areControlsHidden()) return;
   updateTimelineUI();
 });
@@ -1045,15 +1454,28 @@ video.addEventListener('progress', () => {
 });
 
 video.addEventListener('play', () => {
+  const keepHidden = suppressControlsOnPlay;
+  suppressControlsOnPlay = false;
+
   updatePlayPauseUI();
   wakeLock.activate();
-  showControls(true);
+  startFpsProbeIfNeeded();
+  if (isLoopActive()) {
+    startLoopWatcher();
+  }
+  if (!keepHidden) {
+    showControls(true);
+  }
   if ('mediaSession' in navigator) {
     navigator.mediaSession.playbackState = 'playing';
   }
 });
 
 video.addEventListener('pause', () => {
+  stopLoopWatcher();
+  stopFpsProbe();
+  if (internalPauseForReverse) return;
+
   updatePlayPauseUI();
   wakeLock.deactivate();
   showControls(false);
@@ -1063,11 +1485,40 @@ video.addEventListener('pause', () => {
 });
 
 video.addEventListener('ended', () => {
+  stopLoopWatcher();
+  stopFpsProbe();
+  if (isLoopActive()) {
+    if (pingPong) {
+      enterReverseLeg();
+    } else {
+      video.currentTime = loopStart;
+      suppressControlsOnPlay = areControlsHidden();
+      video.play().catch(() => {});
+    }
+    return;
+  }
+
   updatePlayPauseUI();
   wakeLock.deactivate();
   showControls(false);
   if ('mediaSession' in navigator) {
     navigator.mediaSession.playbackState = 'paused';
+  }
+});
+
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden') {
+    stopLoopWatcher();
+    if (reverseRafId) {
+      window.cancelAnimationFrame(reverseRafId);
+      reverseRafId = 0;
+    }
+  } else {
+    if (isReversePlaying && isLoopActive() && pingPong) {
+      enterReverseLeg();
+    } else if (isLoopActive() && !video.paused && !video.ended) {
+      startLoopWatcher();
+    }
   }
 });
 
@@ -1341,6 +1792,31 @@ document.addEventListener('keydown', (e) => {
     case 'm':
       e.preventDefault();
       toggleMute();
+      break;
+
+    case '[':
+      e.preventDefault();
+      toggleLoopStart();
+      break;
+
+    case ']':
+      e.preventDefault();
+      toggleLoopEnd();
+      break;
+
+    case 'p':
+      e.preventDefault();
+      togglePingPong();
+      break;
+
+    case ',':
+      e.preventDefault();
+      stepFrame(-1);
+      break;
+
+    case '.':
+      e.preventDefault();
+      stepFrame(1);
       break;
 
     case 'arrowleft':

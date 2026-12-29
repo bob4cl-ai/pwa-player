@@ -593,6 +593,7 @@ async function inspectMp4Container(file) {
   const audioTracks = [];
   const subtitleTracks = [];
   const unsupportedSubtitleTracks = [];
+  let videoFrameDuration = 0;
 
   for (const box of topBoxes) {
     if (box.type !== 'trak') continue;
@@ -640,7 +641,31 @@ async function inspectMp4Container(file) {
       if (extLang) language = extLang;
     }
 
-    if (handlerType === 'soun') {
+    if (handlerType === 'vide' && !videoFrameDuration && timescale > 0) {
+      const minf = findChildBox(moovBytes, mdia.dataStart, mdia.end, 'minf');
+      const stbl = minf ? findChildBox(moovBytes, minf.dataStart, minf.end, 'stbl') : null;
+      const stts = stbl ? findChildBox(moovBytes, stbl.dataStart, stbl.end, 'stts') : null;
+      if (stts && stts.dataStart + 16 <= stts.end) {
+        const entryCount = view.getUint32(stts.dataStart + 4);
+        let totalSamples = 0;
+        let totalTicks = 0;
+        let p = stts.dataStart + 8;
+        for (let i = 0; i < entryCount && p + 8 <= stts.end; i++, p += 8) {
+          const count = view.getUint32(p);
+          const delta = view.getUint32(p + 4);
+          if (count > 0 && delta > 0) {
+            totalSamples += count;
+            totalTicks += count * delta;
+          }
+        }
+        if (totalSamples > 0 && totalTicks > 0) {
+          const avgDur = (totalTicks / totalSamples) / timescale;
+          if (avgDur >= 1 / 120 && avgDur <= 1 / 8) {
+            videoFrameDuration = avgDur;
+          }
+        }
+      }
+    } else if (handlerType === 'soun') {
       audioTracks.push({ language, label });
     } else if (MP4_SUBTITLE_HANDLERS.has(handlerType)) {
       // Skip QuickTime chapter tracks referenced by video's tref -> chap
@@ -688,6 +713,7 @@ async function inspectMp4Container(file) {
 
   return {
     container: 'mp4',
+    videoFrameDuration,
     audioTracks,
     subtitleTracks,
     unsupportedSubtitleTracks,
@@ -1001,12 +1027,18 @@ async function inspectMkvContainer(file) {
   const audioTracks = [];
   const subtitleTracks = [];
   const unsupportedSubtitleTracks = [];
+  let videoFrameDuration = 0;
 
   for (const t of entries) {
     // Per Matroska specification, omitted Language defaults to 'eng'
     const language = t.languageIetf || t.language || 'eng';
 
-    if (t.trackType === 2) {
+    if (t.trackType === 1 && !videoFrameDuration && t.defaultDuration > 0) {
+      const dur = t.defaultDuration / 1e9;
+      if (dur >= 1 / 120 && dur <= 1 / 8) {
+        videoFrameDuration = dur;
+      }
+    } else if (t.trackType === 2) {
       audioTracks.push({
         trackNumber: t.trackNumber,
         language,
@@ -1038,6 +1070,7 @@ async function inspectMkvContainer(file) {
 
   return {
     container: 'mkv',
+    videoFrameDuration,
     audioTracks,
     subtitleTracks,
     unsupportedSubtitleTracks,

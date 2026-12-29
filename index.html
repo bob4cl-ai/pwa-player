@@ -24,6 +24,7 @@
         <span id="media-title" class="media-title">PWA Player</span>
       </div>
       <div class="top-bar-right">
+        <span id="loop-badge" class="status-badge loop-active" hidden aria-label="Loop status"></span>
         <span id="meta-badge" class="status-badge" hidden aria-label="Video dimensions"></span>
         <span id="wakelock-badge" class="status-badge wake-active" hidden title="Screen dimming and idle sleep suspended while playing (critical low battery sleep still applies)">
           <span class="status-dot" aria-hidden="true"></span>
@@ -216,8 +217,11 @@
           >
             <div class="progress-track">
               <div id="progress-buffered" class="progress-buffered"></div>
+              <div id="progress-loop-range" class="progress-loop-range" hidden></div>
               <div id="progress-played" class="progress-played"></div>
             </div>
+            <div id="loop-marker-start" class="loop-marker loop-marker-start" hidden aria-hidden="true"></div>
+            <div id="loop-marker-end" class="loop-marker loop-marker-end" hidden aria-hidden="true"></div>
             <div id="progress-thumb" class="progress-thumb"></div>
             <div id="progress-tooltip" class="progress-tooltip" aria-hidden="true">0:00</div>
           </div>
@@ -315,6 +319,18 @@
         <div class="shortcut-row">
           <span class="shortcut-desc">Audio next / prev</span>
           <span class="shortcut-keys"><kbd>a</kbd> <kbd>q</kbd></span>
+        </div>
+        <div class="shortcut-row">
+          <span class="shortcut-desc">Loop start / end</span>
+          <span class="shortcut-keys"><kbd>[</kbd> <kbd>]</kbd></span>
+        </div>
+        <div class="shortcut-row">
+          <span class="shortcut-desc">Ping-pong loop</span>
+          <span class="shortcut-keys"><kbd>p</kbd></span>
+        </div>
+        <div class="shortcut-row">
+          <span class="shortcut-desc">Frame step (paused)</span>
+          <span class="shortcut-keys"><kbd>,</kbd> <kbd>.</kbd></span>
         </div>
       </div>
       <p class="shortcuts-footnote">

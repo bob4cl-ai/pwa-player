@@ -33,6 +33,9 @@ A clean, battery- and resource-efficient Progressive Web Application modeled aft
 | `r` | Cycle aspect ratios (`Fit`, `Fill`, `16:9`, `4:3`, `21:9`, `Stretch`) |
 | `s` / `w` | Cycle embedded & external subtitles / closed captions forward / reverse (`Off` included) |
 | `a` / `q` | Cycle audio tracks forward / reverse |
+| `[` / `]` | Set or clear loop start / end point (loops automatically when both are set) |
+| `p` | Toggle ping-pong loop (forward then reverse) while looping |
+| `,` / `.` | Step back / forward one frame when paused |
 | `?` | Show keyboard shortcuts dialog |
 
 > **Audio Track Switching in Chrome / ChromeOS**: Chrome keeps native `HTMLMediaElement.audioTracks` behind `chrome://flags/#enable-experimental-web-platform-features` by default. Enable that flag and relaunch Chrome/ChromeOS to switch embedded audio tracks directly through the hardware pipeline (pressing `a` when disabled shows a built-in helper dialog with a one-click Copy button).
