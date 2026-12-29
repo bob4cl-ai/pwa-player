@@ -132,7 +132,6 @@ let loopStart = null;
 let loopEnd = null;
 let pingPong = false;
 let isReversePlaying = false;
-let internalPauseForReverse = false;
 let suppressControlsOnPlay = false;
 let reverseClockTime = 0;
 let reverseLastPerfMs = 0;
@@ -767,9 +766,7 @@ function enterReverseLeg() {
   stopReversePlayback();
 
   isReversePlaying = true;
-  internalPauseForReverse = true;
   video.pause();
-  internalPauseForReverse = false;
 
   reverseClockTime = clamp(video.currentTime, loopStart, loopEnd);
   reverseLastPerfMs = performance.now();
@@ -1454,7 +1451,7 @@ video.addEventListener('progress', () => {
 });
 
 video.addEventListener('play', () => {
-  const keepHidden = suppressControlsOnPlay;
+  const keepHidden = suppressControlsOnPlay || (isLoopActive() && areControlsHidden());
   suppressControlsOnPlay = false;
 
   updatePlayPauseUI();
@@ -1474,7 +1471,8 @@ video.addEventListener('play', () => {
 video.addEventListener('pause', () => {
   stopLoopWatcher();
   stopFpsProbe();
-  if (internalPauseForReverse) return;
+  // video.pause() dispatches 'pause' asynchronously; keep controls hidden & wake lock active during ping-pong reverse leg
+  if (isReversePlaying) return;
 
   updatePlayPauseUI();
   wakeLock.deactivate();
