@@ -1,4 +1,4 @@
-const CACHE_NAME = 'pwa-player-v10';
+const CACHE_NAME = 'pwa-player-v11';
 
 const APP_SHELL_ASSETS = [
   './',
@@ -13,6 +13,7 @@ const APP_SHELL_ASSETS = [
   './js/mkv-subtitle-worker.js',
   './js/vobsub.js',
   './js/cea608.js',
+  './js/pingpong.js',
   './icons/icon.svg',
   './icons/icon-192.png',
   './icons/icon-512.png',

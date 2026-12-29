@@ -175,38 +175,55 @@ button:focus-visible,
   pointer-events: none;
 }
 
+.pingpong-canvas {
+  position: absolute;
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  background: transparent;
+  pointer-events: none;
+  z-index: 1;
+}
+
 /* Aspect Ratio Modes (Zero-JS Resize Layout via cqw/cqh) */
-.video-element.aspect-fit {
+.video-element.aspect-fit,
+.pingpong-canvas.aspect-fit {
   width: 100%;
   height: 100%;
   object-fit: contain;
 }
 
-.video-element.aspect-fill {
+.video-element.aspect-fill,
+.pingpong-canvas.aspect-fill {
   width: 100%;
   height: 100%;
   object-fit: cover;
 }
 
-.video-element.aspect-16-9 {
+.video-element.aspect-16-9,
+.pingpong-canvas.aspect-16-9 {
   width: min(100cqw, calc(100cqh * 16 / 9));
   height: min(100cqh, calc(100cqw * 9 / 16));
   object-fit: fill;
 }
 
-.video-element.aspect-4-3 {
+.video-element.aspect-4-3,
+.pingpong-canvas.aspect-4-3 {
   width: min(100cqw, calc(100cqh * 4 / 3));
   height: min(100cqh, calc(100cqw * 3 / 4));
   object-fit: fill;
 }
 
-.video-element.aspect-21-9 {
+.video-element.aspect-21-9,
+.pingpong-canvas.aspect-21-9 {
   width: min(100cqw, calc(100cqh * 21 / 9));
   height: min(100cqh, calc(100cqw * 9 / 21));
   object-fit: fill;
 }
 
-.video-element.aspect-stretch {
+.video-element.aspect-stretch,
+.pingpong-canvas.aspect-stretch {
   width: 100%;
   height: 100%;
   object-fit: fill;

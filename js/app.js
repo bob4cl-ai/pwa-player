@@ -14,6 +14,7 @@
 import { WakeLockManager } from './wakelock.js';
 import { SubtitleTrackManager, isSubtitleFile } from './subtitles.js';
 import { inspectContainerTracks } from './container-tracks.js';
+import { PingPongFrameCache } from './pingpong.js';
 import {
   formatTrackDisplayName,
   formatCompactPillLabel,
@@ -45,6 +46,8 @@ const SKIP_LONG_SEC = 30;
 // DOM Elements
 const shell = document.getElementById('player-shell');
 const video = document.getElementById('video-player');
+const pingPongCanvas = document.getElementById('pingpong-canvas');
+const pingPongCtx = pingPongCanvas ? pingPongCanvas.getContext('2d', { alpha: false }) : null;
 const bitmapSubtitleCanvas = document.getElementById('bitmap-subtitle-canvas');
 const videoStage = document.getElementById('video-stage');
 const controlsContainer = document.getElementById('controls-container');
@@ -142,8 +145,11 @@ let detectedFrameDuration = 1 / 30;
 let hasExactFrameDuration = false;
 let fpsSamplePrevMediaTime = -1;
 let fpsSampleVfcId = 0;
+let lastDrawnReverseFrame = null;
+let hidePingPongCanvasTimer = 0;
 
 // Subsystems
+const pingPongCache = new PingPongFrameCache();
 const subtitleManager = new SubtitleTrackManager(video, bitmapSubtitleCanvas, () => {
   updateSubtitleUI();
 });
@@ -569,7 +575,10 @@ async function togglePlayPause() {
     return;
   }
   if (isReversePlaying) {
-    stopReversePlayback();
+    const frozenTime = clamp(reverseClockTime, 0, video.duration || 0);
+    stopReversePlayback(false);
+    video.currentTime = frozenTime;
+    hidePingPongCanvasAfterSeek();
     updatePlayPauseUI();
     wakeLock.deactivate();
     showControls(false);
@@ -595,10 +604,11 @@ async function togglePlayPause() {
 function skipBy(deltaSeconds) {
   if (!hasMedia || !Number.isFinite(video.duration)) return;
   const wasReverse = isReversePlaying;
+  const baseTime = wasReverse ? reverseClockTime : video.currentTime;
   if (wasReverse) {
-    stopReversePlayback();
+    stopReversePlayback(true);
   }
-  const target = clamp(video.currentTime + deltaSeconds, 0, video.duration);
+  const target = clamp(baseTime + deltaSeconds, 0, video.duration);
   video.currentTime = target;
   if (!areControlsHidden()) {
     updateTimelineUI(target);
@@ -614,6 +624,65 @@ function skipBy(deltaSeconds) {
 /* ==========================================================================
    A-B Loop ([ / ]), Ping-Pong (p), and Paused Frame Stepping (, / .)
    ========================================================================== */
+
+function hidePingPongCanvasImmediately() {
+  if (hidePingPongCanvasTimer) {
+    window.clearTimeout(hidePingPongCanvasTimer);
+    hidePingPongCanvasTimer = 0;
+  }
+  lastDrawnReverseFrame = null;
+  if (pingPongCanvas) {
+    pingPongCanvas.hidden = true;
+  }
+}
+
+/**
+ * Keep the last reversed canvas frame visible until <video> finishes its seek
+ * so there is zero black flash when handing back to native forward playback or pause.
+ */
+function hidePingPongCanvasAfterSeek() {
+  if (!pingPongCanvas || pingPongCanvas.hidden) return;
+  if (hidePingPongCanvasTimer) {
+    window.clearTimeout(hidePingPongCanvasTimer);
+  }
+  const onSettled = () => {
+    if (!isReversePlaying) {
+      hidePingPongCanvasImmediately();
+    }
+  };
+  video.addEventListener('seeked', onSettled, { once: true });
+  hidePingPongCanvasTimer = window.setTimeout(onSettled, 250);
+}
+
+function drawReverseFrame(frame) {
+  if (!frame || !frame.bitmap || !pingPongCanvas || !pingPongCtx) return false;
+  if (frame === lastDrawnReverseFrame && !pingPongCanvas.hidden) return true;
+
+  const w = frame.bitmap.width;
+  const h = frame.bitmap.height;
+  if (pingPongCanvas.width !== w || pingPongCanvas.height !== h) {
+    pingPongCanvas.width = w;
+    pingPongCanvas.height = h;
+  }
+  pingPongCtx.drawImage(frame.bitmap, 0, 0, w, h);
+  pingPongCanvas.hidden = false;
+  lastDrawnReverseFrame = frame;
+  return true;
+}
+
+function ensurePingPongCacheReady() {
+  if (!isLoopActive() || !pingPong) return;
+  pingPongCache.configure(
+    loopStart,
+    loopEnd,
+    video,
+    detectedFrameDuration,
+    videoStage.clientWidth || window.innerWidth || 1280
+  );
+  if (!video.paused && !video.ended && !isReversePlaying) {
+    pingPongCache.startForwardCapture();
+  }
+}
 
 function stopFpsProbe() {
   if (fpsSampleVfcId && typeof video.cancelVideoFrameCallback === 'function') {
@@ -662,17 +731,21 @@ function stopLoopWatcher() {
   loopWatchUsesVfc = false;
 }
 
-function stopReversePlayback() {
+function stopReversePlayback(hideCanvasNow = true) {
   if (reverseRafId) {
     window.cancelAnimationFrame(reverseRafId);
     reverseRafId = 0;
   }
   isReversePlaying = false;
+  if (hideCanvasNow) {
+    hidePingPongCanvasImmediately();
+  }
 }
 
 function resetLoopState() {
   stopLoopWatcher();
-  stopReversePlayback();
+  stopReversePlayback(true);
+  pingPongCache.clear();
   loopStart = null;
   loopEnd = null;
   pingPong = false;
@@ -726,6 +799,10 @@ function startLoopWatcher() {
   if (!isLoopActive() || video.paused || video.ended || isReversePlaying) return;
   if (document.visibilityState === 'hidden') return;
 
+  if (pingPong) {
+    ensurePingPongCacheReady();
+  }
+
   const checkLoopBoundary = () => {
     loopWatchId = 0;
     if (!isLoopActive() || video.paused || isReversePlaying) return;
@@ -763,15 +840,22 @@ function startLoopWatcher() {
 function enterReverseLeg() {
   if (!isLoopActive() || !pingPong) return;
   stopLoopWatcher();
-  stopReversePlayback();
+  stopReversePlayback(false);
+  pingPongCache.markForwardPassEnded();
 
   isReversePlaying = true;
   video.pause();
 
   reverseClockTime = clamp(video.currentTime, loopStart, loopEnd);
   reverseLastPerfMs = performance.now();
+  lastDrawnReverseFrame = null;
   updatePlayPauseUI();
   wakeLock.activate();
+
+  // Draw the initial boundary frame immediately from cache if available
+  if (pingPongCache.hasCoverageAt(reverseClockTime)) {
+    drawReverseFrame(pingPongCache.getFrameAt(reverseClockTime));
+  }
 
   const stepReverse = (now) => {
     reverseRafId = 0;
@@ -783,21 +867,35 @@ function enterReverseLeg() {
     reverseClockTime -= dt;
 
     if (reverseClockTime <= loopStart) {
-      stopReversePlayback();
+      stopReversePlayback(false);
       video.currentTime = loopStart;
       if (!areControlsHidden() && !isScrubbing) {
         updateTimelineUI(loopStart);
       }
       suppressControlsOnPlay = areControlsHidden();
+      hidePingPongCanvasAfterSeek();
       video.play().catch(() => {});
       return;
     }
 
-    const minSeekStep = Math.max(0.02, detectedFrameDuration * 0.8);
-    if (!video.seeking && Math.abs(video.currentTime - reverseClockTime) >= minSeekStep) {
-      video.currentTime = reverseClockTime;
+    // Fast path: silky native-framerate GPU ImageBitmap blitting (zero backward video seeking!)
+    if (pingPongCache.hasCoverageAt(reverseClockTime)) {
+      const frame = pingPongCache.getFrameAt(reverseClockTime);
+      drawReverseFrame(frame);
       if (!areControlsHidden() && !isScrubbing) {
         updateTimelineUI(reverseClockTime);
+      }
+    } else {
+      // Fallback for uncaptured partial first pass or loops > 30s
+      if (pingPongCanvas && !pingPongCanvas.hidden) {
+        hidePingPongCanvasImmediately();
+      }
+      const minSeekStep = Math.max(0.02, detectedFrameDuration * 0.8);
+      if (!video.seeking && Math.abs(video.currentTime - reverseClockTime) >= minSeekStep) {
+        video.currentTime = reverseClockTime;
+        if (!areControlsHidden() && !isScrubbing) {
+          updateTimelineUI(reverseClockTime);
+        }
       }
     }
 
@@ -810,7 +908,8 @@ function enterReverseLeg() {
 function beginLoopPlayback() {
   if (!isLoopActive()) return;
   stopLoopWatcher();
-  stopReversePlayback();
+  stopReversePlayback(true);
+  pingPongCache.clear();
 
   video.currentTime = loopStart;
   if (!areControlsHidden()) {
@@ -827,10 +926,16 @@ function beginLoopPlayback() {
 function stopLoopingKeepPlaying() {
   stopLoopWatcher();
   pingPong = false;
+  pingPongCache.clear();
   if (isReversePlaying) {
-    stopReversePlayback();
+    const resumeTime = clamp(reverseClockTime, 0, video.duration || 0);
+    stopReversePlayback(false);
+    video.currentTime = resumeTime;
+    hidePingPongCanvasAfterSeek();
     suppressControlsOnPlay = areControlsHidden();
     video.play().catch(() => {});
+  } else {
+    hidePingPongCanvasImmediately();
   }
   updateLoopUI();
 }
@@ -845,7 +950,7 @@ function toggleLoopStart() {
     return;
   }
 
-  const t = clamp(video.currentTime, 0, video.duration);
+  const t = clamp(isReversePlaying ? reverseClockTime : video.currentTime, 0, video.duration);
   if (loopEnd !== null) {
     if (Math.abs(t - loopEnd) < 0.05) {
       showOSD('Loop start and end must be distinct');
@@ -877,7 +982,7 @@ function toggleLoopEnd() {
     return;
   }
 
-  const t = clamp(video.currentTime, 0, video.duration);
+  const t = clamp(isReversePlaying ? reverseClockTime : video.currentTime, 0, video.duration);
   if (loopStart !== null) {
     if (Math.abs(t - loopStart) < 0.05) {
       showOSD('Loop start and end must be distinct');
@@ -909,12 +1014,23 @@ function togglePingPong() {
   pingPong = !pingPong;
   updateLoopUI();
 
-  if (!pingPong && isReversePlaying) {
-    stopReversePlayback();
-    suppressControlsOnPlay = areControlsHidden();
-    video.play().catch(() => {});
-  } else if (pingPong && !video.paused && !isReversePlaying) {
-    startLoopWatcher();
+  if (!pingPong) {
+    pingPongCache.clear();
+    if (isReversePlaying) {
+      const resumeTime = clamp(reverseClockTime, 0, video.duration || 0);
+      stopReversePlayback(false);
+      video.currentTime = resumeTime;
+      hidePingPongCanvasAfterSeek();
+      suppressControlsOnPlay = areControlsHidden();
+      video.play().catch(() => {});
+    } else {
+      hidePingPongCanvasImmediately();
+    }
+  } else {
+    ensurePingPongCacheReady();
+    if (!video.paused && !isReversePlaying) {
+      startLoopWatcher();
+    }
   }
 
   showOSD(pingPong ? 'Loop: Ping-Pong On' : 'Loop: Ping-Pong Off');
@@ -997,6 +1113,10 @@ function cycleAspectRatio() {
 
   video.classList.remove(prev.className);
   video.classList.add(next.className);
+  if (pingPongCanvas) {
+    pingPongCanvas.classList.remove(prev.className);
+    pingPongCanvas.classList.add(next.className);
+  }
   aspectLabel.textContent = next.shortLabel;
   aspectRatioBtn.classList.toggle('is-active', aspectIndex !== 0);
   showOSD(`Aspect Ratio: ${next.label}`);
@@ -1471,6 +1591,7 @@ video.addEventListener('play', () => {
 video.addEventListener('pause', () => {
   stopLoopWatcher();
   stopFpsProbe();
+  pingPongCache.stopForwardCapture();
   // video.pause() dispatches 'pause' asynchronously; keep controls hidden & wake lock active during ping-pong reverse leg
   if (isReversePlaying) return;
 
@@ -1507,6 +1628,7 @@ video.addEventListener('ended', () => {
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'hidden') {
     stopLoopWatcher();
+    pingPongCache.stopForwardCapture();
     if (reverseRafId) {
       window.cancelAnimationFrame(reverseRafId);
       reverseRafId = 0;
