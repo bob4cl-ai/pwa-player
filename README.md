@@ -38,6 +38,13 @@ A clean, battery- and resource-efficient Progressive Web Application modeled aft
 | `,` / `.` | Step back / forward one frame when paused |
 | `?` | Show keyboard shortcuts dialog |
 
+## Touch Screen Controls
+
+- **Tap center of video**: Play / Pause (tap outer edge to show/hide controls)
+- **Slide up / down on right side**: Increase / decrease volume
+- **Slide up / down on left side**: Increase / decrease brightness
+- **Slide right / left along top or bottom**: Scrub forward / backward along the timeline
+
 > **Audio Track Switching in Chrome / ChromeOS**: Chrome keeps native `HTMLMediaElement.audioTracks` behind `chrome://flags/#enable-experimental-web-platform-features` by default. Enable that flag and relaunch Chrome/ChromeOS to switch embedded audio tracks directly through the hardware pipeline (pressing `a` when disabled shows a built-in helper dialog with a one-click Copy button).
 
 ## Installing as a PWA

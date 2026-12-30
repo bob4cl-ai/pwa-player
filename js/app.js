@@ -67,6 +67,10 @@ const iconVolHigh = document.getElementById('icon-vol-high');
 const iconVolMuted = document.getElementById('icon-vol-muted');
 const volumeSlider = document.getElementById('volume-slider');
 
+const loopStartBtn = document.getElementById('loop-start-btn');
+const loopEndBtn = document.getElementById('loop-end-btn');
+const pingPongBtn = document.getElementById('pingpong-btn');
+
 const subtitleBtn = document.getElementById('subtitle-btn');
 const subtitleLabel = document.getElementById('subtitle-label');
 const audioTrackBtn = document.getElementById('audio-track-btn');
@@ -147,6 +151,8 @@ let fpsSamplePrevMediaTime = -1;
 let fpsSampleVfcId = 0;
 let lastDrawnReverseFrame = null;
 let hidePingPongCanvasTimer = 0;
+let videoBrightness = 1;
+let suppressMouseUntil = 0;
 
 // Subsystems
 const pingPongCache = new PingPongFrameCache();
@@ -791,6 +797,29 @@ function updateLoopUI() {
     loopBadge.hidden = false;
   } else {
     loopBadge.hidden = true;
+  }
+
+  const startSet = loopStart !== null;
+  const endSet = loopEnd !== null;
+  const ppActive = pingPong && isLoopActive();
+
+  if (loopStartBtn) {
+    loopStartBtn.classList.toggle('is-active', startSet);
+    loopStartBtn.setAttribute('aria-pressed', String(startSet));
+    loopStartBtn.title = startSet
+      ? `Clear loop start (${formatTime(loopStart)}) ([)`
+      : 'Set / clear loop start ([)';
+  }
+  if (loopEndBtn) {
+    loopEndBtn.classList.toggle('is-active', endSet);
+    loopEndBtn.setAttribute('aria-pressed', String(endSet));
+    loopEndBtn.title = endSet
+      ? `Clear loop end (${formatTime(loopEnd)}) (])`
+      : 'Set / clear loop end (])';
+  }
+  if (pingPongBtn) {
+    pingPongBtn.classList.toggle('is-active', ppActive);
+    pingPongBtn.setAttribute('aria-pressed', String(ppActive));
   }
 }
 
@@ -1675,6 +1704,9 @@ playPauseBtn.addEventListener('click', togglePlayPause);
 skipBackBtn.addEventListener('click', () => skipBy(-SKIP_SHORT_SEC));
 skipForwardBtn.addEventListener('click', () => skipBy(SKIP_SHORT_SEC));
 muteBtn.addEventListener('click', toggleMute);
+if (loopStartBtn) loopStartBtn.addEventListener('click', toggleLoopStart);
+if (loopEndBtn) loopEndBtn.addEventListener('click', toggleLoopEnd);
+if (pingPongBtn) pingPongBtn.addEventListener('click', togglePingPong);
 subtitleBtn.addEventListener('click', () => cycleSubtitles(1));
 audioTrackBtn.addEventListener('click', () => cycleAudioTracks(1));
 aspectRatioBtn.addEventListener('click', cycleAspectRatio);
@@ -1711,11 +1743,193 @@ fileInput.addEventListener('change', () => {
   }
 });
 
-// Click / double-click on video stage (play/pause & fullscreen)
+/* ==========================================================================
+   Touch Screen Gesture Controls
+   - Tap near center: Play / Pause (tap edges toggles controls)
+   - Slide up / down on right side: Volume up / down
+   - Slide up / down on left side: Brightness up / down (GPU CSS filter)
+   - Slide right / left along top or bottom: Timeline scrub forward / back
+   ========================================================================== */
+
+function applyVideoBrightness(nextValue) {
+  videoBrightness = clamp(Math.round(nextValue * 100) / 100, 0.25, 1.5);
+  const filterValue = Math.abs(videoBrightness - 1) < 0.005 ? '' : `brightness(${videoBrightness})`;
+  video.style.filter = filterValue;
+  if (pingPongCanvas) {
+    pingPongCanvas.style.filter = filterValue;
+  }
+  showOSD(`Brightness: ${Math.round(videoBrightness * 100)}%`);
+}
+
+const activeTouchIds = new Set();
+let touchState = null;
+let touchScrubRafId = 0;
+let pendingTouchScrubTarget = null;
+
+function flushTouchScrub() {
+  if (pendingTouchScrubTarget === null || !touchState) return;
+  const target = pendingTouchScrubTarget;
+  pendingTouchScrubTarget = null;
+  video.currentTime = target;
+  if (!areControlsHidden()) {
+    updateTimelineUI(target);
+  }
+  const delta = Math.round(target - touchState.initialTime);
+  const sign = delta >= 0 ? '+' : '';
+  showOSD(`${sign}${delta}s · ${formatTime(target)}`);
+}
+
+videoStage.addEventListener('pointerdown', (e) => {
+  if (e.pointerType !== 'touch' || !hasMedia || isAnyModalOpen()) return;
+  if (e.target !== videoStage && e.target !== video && e.target !== pingPongCanvas) return;
+
+  activeTouchIds.add(e.pointerId);
+  // Cancel single-finger gesture if multi-touch begins
+  if (activeTouchIds.size > 1) {
+    touchState = null;
+    if (touchScrubRafId) {
+      window.cancelAnimationFrame(touchScrubRafId);
+      touchScrubRafId = 0;
+    }
+    pendingTouchScrubTarget = null;
+    return;
+  }
+
+  const rect = videoStage.getBoundingClientRect();
+  if (rect.width <= 0 || rect.height <= 0) return;
+
+  touchState = {
+    pointerId: e.pointerId,
+    startX: e.clientX,
+    startY: e.clientY,
+    startRx: clamp((e.clientX - rect.left) / rect.width, 0, 1),
+    startRy: clamp((e.clientY - rect.top) / rect.height, 0, 1),
+    startTimeMs: performance.now(),
+    rect,
+    mode: 'pending', // 'pending' | 'volume' | 'brightness' | 'scrub' | 'ignore'
+    initialVolume: video.muted ? 0 : video.volume,
+    initialBrightness: videoBrightness,
+    initialTime: isReversePlaying ? reverseClockTime : (Number.isFinite(video.currentTime) ? video.currentTime : 0),
+    wasReverse: false
+  };
+
+  try {
+    videoStage.setPointerCapture(e.pointerId);
+  } catch {
+    // Ignore capture error if pointer already released
+  }
+});
+
+videoStage.addEventListener('pointermove', (e) => {
+  if (e.pointerType !== 'touch' || !touchState || e.pointerId !== touchState.pointerId) return;
+
+  const dx = e.clientX - touchState.startX;
+  const dy = e.clientY - touchState.startY;
+  const absX = Math.abs(dx);
+  const absY = Math.abs(dy);
+
+  if (touchState.mode === 'pending') {
+    if (Math.hypot(dx, dy) < 10) return;
+
+    if (absX > absY * 1.15) {
+      // Horizontal slide along top or bottom band scrubs timeline
+      if (touchState.startRy <= 0.28 || touchState.startRy >= 0.72) {
+        touchState.mode = 'scrub';
+        if (isReversePlaying) {
+          touchState.wasReverse = true;
+          stopReversePlayback(true);
+        }
+      } else {
+        touchState.mode = 'ignore';
+      }
+    } else if (absY >= absX * 1.15) {
+      // Vertical slide: right side = volume, left side = brightness
+      if (touchState.startRx >= 0.55) {
+        touchState.mode = 'volume';
+      } else if (touchState.startRx <= 0.45) {
+        touchState.mode = 'brightness';
+      } else {
+        touchState.mode = 'ignore';
+      }
+    } else {
+      return;
+    }
+  }
+
+  if (touchState.mode === 'volume') {
+    const travel = Math.max(120, touchState.rect.height * 0.55);
+    const nextVol = clamp(Math.round((touchState.initialVolume + (-dy / travel)) * 100) / 100, 0, 1);
+    video.volume = nextVol;
+    video.muted = nextVol === 0;
+    if (nextVol > 0) lastNonZeroVolume = nextVol;
+    updateVolumeUI();
+    showOSD(video.muted ? 'Muted' : `Volume: ${Math.round(nextVol * 100)}%`);
+  } else if (touchState.mode === 'brightness') {
+    const travel = Math.max(120, touchState.rect.height * 0.55);
+    applyVideoBrightness(touchState.initialBrightness + ((-dy / travel) * 1.25));
+  } else if (touchState.mode === 'scrub') {
+    if (!Number.isFinite(video.duration) || video.duration <= 0) return;
+    const scrubSpan = Math.min(video.duration, 180);
+    const deltaSec = (dx / Math.max(160, touchState.rect.width)) * scrubSpan;
+    pendingTouchScrubTarget = clamp(touchState.initialTime + deltaSec, 0, video.duration);
+    if (!touchScrubRafId) {
+      touchScrubRafId = window.requestAnimationFrame(() => {
+        touchScrubRafId = 0;
+        flushTouchScrub();
+      });
+    }
+  }
+});
+
+function finishTouchGesture(e) {
+  if (e.pointerType !== 'touch') return;
+  activeTouchIds.delete(e.pointerId);
+  suppressMouseUntil = performance.now() + 500;
+
+  if (!touchState || e.pointerId !== touchState.pointerId) return;
+  const finished = touchState;
+
+  if (touchScrubRafId) {
+    window.cancelAnimationFrame(touchScrubRafId);
+    touchScrubRafId = 0;
+  }
+  if (finished.mode === 'scrub') {
+    flushTouchScrub();
+    if (finished.wasReverse) {
+      suppressControlsOnPlay = areControlsHidden();
+      video.play().catch(() => {});
+    }
+  } else if (finished.mode === 'pending' && e.type === 'pointerup') {
+    const elapsed = performance.now() - finished.startTimeMs;
+    if (elapsed < 400) {
+      const inCenter =
+        finished.startRx >= 0.25 && finished.startRx <= 0.75 &&
+        finished.startRy >= 0.25 && finished.startRy <= 0.75;
+      if (inCenter) {
+        togglePlayPause();
+      } else if (areControlsHidden()) {
+        showControls(true);
+      } else {
+        hideControlsImmediately();
+      }
+    }
+  }
+
+  touchState = null;
+  pendingTouchScrubTarget = null;
+  if (videoStage.hasPointerCapture && videoStage.hasPointerCapture(e.pointerId)) {
+    videoStage.releasePointerCapture(e.pointerId);
+  }
+}
+
+videoStage.addEventListener('pointerup', finishTouchGesture);
+videoStage.addEventListener('pointercancel', finishTouchGesture);
+
+// Mouse click / double-click on video stage (play/pause & fullscreen)
 let stageClickTimer = 0;
 videoStage.addEventListener('click', (e) => {
-  if (!hasMedia) return;
-  if (e.target !== videoStage && e.target !== video) return;
+  if (!hasMedia || performance.now() < suppressMouseUntil) return;
+  if (e.target !== videoStage && e.target !== video && e.target !== pingPongCanvas) return;
   showControls(true);
 
   if (stageClickTimer) {
@@ -1730,8 +1944,8 @@ videoStage.addEventListener('click', (e) => {
 });
 
 videoStage.addEventListener('dblclick', (e) => {
-  if (!hasMedia) return;
-  if (e.target !== videoStage && e.target !== video) return;
+  if (!hasMedia || performance.now() < suppressMouseUntil) return;
+  if (e.target !== videoStage && e.target !== video && e.target !== pingPongCanvas) return;
   if (stageClickTimer) {
     window.clearTimeout(stageClickTimer);
     stageClickTimer = 0;
@@ -1739,21 +1953,20 @@ videoStage.addEventListener('dblclick', (e) => {
   toggleFullscreen();
 });
 
-// Pointer activity reveals controls; ignore synthetic 0px browser pointermove events
+// Pointer activity reveals controls for mouse/pen; ignore touch gestures & synthetic 0px pointermove events
 shell.addEventListener('pointermove', (e) => {
   if (!hasMedia) return;
-  if (e.pointerType !== 'touch') {
-    const dx = Math.abs(e.clientX - lastPointerX);
-    const dy = Math.abs(e.clientY - lastPointerY);
-    if (lastPointerX >= 0 && dx < 4 && dy < 4) return;
-    lastPointerX = e.clientX;
-    lastPointerY = e.clientY;
-  }
+  if (e.pointerType === 'touch' || performance.now() < suppressMouseUntil) return;
+  const dx = Math.abs(e.clientX - lastPointerX);
+  const dy = Math.abs(e.clientY - lastPointerY);
+  if (lastPointerX >= 0 && dx < 4 && dy < 4) return;
+  lastPointerX = e.clientX;
+  lastPointerY = e.clientY;
   showControls(true);
 }, { passive: true });
 
 shell.addEventListener('pointerleave', () => {
-  if (hasMedia && !video.paused && !isScrubbing) {
+  if (hasMedia && isEffectivelyPlaying() && !isScrubbing) {
     hideControlsImmediately();
   }
 }, { passive: true });
