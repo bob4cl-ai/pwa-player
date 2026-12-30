@@ -51,6 +51,7 @@ const pingPongCtx = pingPongCanvas ? pingPongCanvas.getContext('2d', { alpha: fa
 const bitmapSubtitleCanvas = document.getElementById('bitmap-subtitle-canvas');
 const videoStage = document.getElementById('video-stage');
 const controlsContainer = document.getElementById('controls-container');
+const controlsDock = controlsContainer ? controlsContainer.querySelector('.controls-dock') : null;
 const topBar = document.getElementById('top-bar');
 const mediaTitle = document.getElementById('media-title');
 const loopBadge = document.getElementById('loop-badge');
@@ -1112,10 +1113,13 @@ async function toggleFullscreen() {
   try {
     if (isFullscreen()) {
       await exitFullscreen();
-    } else if (shell.requestFullscreen) {
-      await shell.requestFullscreen({ navigationUI: 'hide' });
-    } else if (shell.webkitRequestFullscreen) {
-      shell.webkitRequestFullscreen();
+    } else {
+      const target = document.documentElement || shell;
+      if (target.requestFullscreen) {
+        await target.requestFullscreen({ navigationUI: 'hide' });
+      } else if (target.webkitRequestFullscreen) {
+        target.webkitRequestFullscreen();
+      }
     }
   } catch {
     showOSD('Fullscreen unavailable');
@@ -1902,15 +1906,18 @@ function finishTouchGesture(e) {
   } else if (finished.mode === 'pending' && e.type === 'pointerup') {
     const elapsed = performance.now() - finished.startTimeMs;
     if (elapsed < 400) {
+      // Keep center play/pause well above the bottom control bar area
       const inCenter =
-        finished.startRx >= 0.25 && finished.startRx <= 0.75 &&
-        finished.startRy >= 0.25 && finished.startRy <= 0.75;
+        finished.startRx >= 0.30 && finished.startRx <= 0.70 &&
+        finished.startRy >= 0.25 && finished.startRy <= 0.65;
       if (inCenter) {
         togglePlayPause();
       } else if (areControlsHidden()) {
         showControls(true);
-      } else {
+      } else if (finished.startRy < 0.70) {
         hideControlsImmediately();
+      } else {
+        showControls(true);
       }
     }
   }
@@ -1971,17 +1978,32 @@ shell.addEventListener('pointerleave', () => {
   }
 }, { passive: true });
 
-const keepControlsOpen = () => {
+const keepControlsOpen = (e) => {
+  if (e && e.pointerType === 'touch') return;
   pointerInsideControls = true;
   showControls(false);
 };
-const allowControlsHide = () => {
+const allowControlsHide = (e) => {
+  if (e && e.pointerType === 'touch') return;
   pointerInsideControls = false;
   showControls(true);
 };
 
-controlsContainer.addEventListener('pointerenter', keepControlsOpen, { passive: true });
-controlsContainer.addEventListener('pointerleave', allowControlsHide, { passive: true });
+const dockTarget = controlsDock || controlsContainer;
+dockTarget.addEventListener('pointerenter', keepControlsOpen, { passive: true });
+dockTarget.addEventListener('pointerleave', allowControlsHide, { passive: true });
+dockTarget.addEventListener('pointerdown', (e) => {
+  if (e.pointerType === 'touch') {
+    clearIdleTimer();
+    suppressMouseUntil = performance.now() + 500;
+  }
+}, { passive: true });
+dockTarget.addEventListener('pointerup', (e) => {
+  if (e.pointerType === 'touch') {
+    suppressMouseUntil = performance.now() + 500;
+    showControls(true);
+  }
+}, { passive: true });
 topBar.addEventListener('pointerenter', keepControlsOpen, { passive: true });
 topBar.addEventListener('pointerleave', allowControlsHide, { passive: true });
 
